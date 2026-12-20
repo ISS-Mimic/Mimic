@@ -395,7 +395,7 @@ def main():
     # Twisted/Autobahn (WAMP/TDRS), PyUDev, ephem:
     run_install("python3-twisted python3-autobahn python3-pyudev python3-ephem", "apt")
     # Timezones library (consistent across releases):
-    run_install("python3-pytz", "apt")
+    run_install("python3-tz", "apt")
 
     # BLAS/LAPACK runtime (no *-dev)
     if bullseye:
