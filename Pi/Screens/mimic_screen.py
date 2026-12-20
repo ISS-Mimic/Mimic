@@ -3,9 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 import pathlib
 import subprocess
+import sys
 from subprocess import Popen
 from kivy.uix.screenmanager import Screen
-from kivy.properties import ObjectProperty
+from kivy.properties import ObjectProperty, BooleanProperty
 from kivy.lang import Builder
 from kivy.app import App
 import sqlite3
@@ -15,7 +16,7 @@ from kivy.clock import Clock
 
 from ._base import MimicBase                    # gives mimic_directory + signalcolor
 from utils.logger import log_info, log_error
-from utils.serial import serialWrite            # we'll keep using this, but ensure newline here
+from utils.serial import serialWrite, serial_backlog            # we'll keep using this, but ensure newline here
 
 # -- load KV that sits next to this file -------------------------------------
 kv_path = pathlib.Path(__file__).with_name("MimicScreen.kv")
@@ -79,6 +80,10 @@ class _ChangeGate:
 
 
 class MimicScreen(MimicBase):
+    # True while the telemetry helper scripts are running (drives the
+    # Connect / Disconnect toggle button)
+    telemetry_running = BooleanProperty(False)
+
     log_info("MimicScreen loaded")
     """
     Live ISS telemetry hub.
@@ -179,15 +184,15 @@ class MimicScreen(MimicBase):
 
     # ------------------------------ helpers: writer/pacing/format ------------------------------
 
-    def _write_line(self, line: str):
+    def _write_line(self, line: str, pause_after: float = 0.0):
         """
-        Ensure newline termination and call serialWrite once per update.
-        serialWrite ultimately writes to all open ports (as in your code).
+        Ensure newline termination and queue the line for every open port.
+        serialWrite returns at once; a background thread does the writing.
         """
         if not line.endswith("\n"):
             line = line + "\n"
         try:
-            serialWrite(line)
+            serialWrite(line, pause_after=pause_after)
         except Exception as e:
             log_error(f"serialWrite failed: {e}")
 
@@ -317,6 +322,12 @@ class MimicScreen(MimicBase):
             if hasattr(app, 'led_values'):
                 leds = app.led_values
 
+            # Previous tick still going out at 9600 bps: skip this one rather
+            # than queue stale data (the gate sends the latest values next time)
+            if serial_backlog():
+                self._schedule_next(1.0 / self._BASE_HZ)
+                return
+
             # Apply change gate filtering (use monotonic clock)
             should_send, q_vals, q_leds, reason = self._gate.filter(time.monotonic(), arduino_vals, leds)
 
@@ -327,21 +338,23 @@ class MimicScreen(MimicBase):
                 # Build and send telemetry line
                 telemetry_cmd = self._build_telemetry_command(q_vals)
                 log_info(f"Mimic: sending telemetry ({reason}) → {telemetry_cmd}")
-                self._write_line(telemetry_cmd)
+                # 50ms pause so the microcontroller can process the telemetry
+                # line; the serial writer thread waits, not the UI
+                self._write_line(telemetry_cmd, pause_after=0.05)
                 
-                # Small delay to let microcontroller process telemetry command
-                time.sleep(0.05)  # 50ms delay (kept to match your current behavior)
-                
-                # Send LED commands individually (current behavior)
+                # Send LED commands individually, 20ms apart
                 led_commands = self._build_led_commands(q_vals)
                 if led_commands:
                     for led_cmd in led_commands:
-                        self._write_line(led_cmd)
-                        time.sleep(0.02)  # 20ms delay between LED commands
+                        self._write_line(led_cmd, pause_after=0.02)
                     log_info(f"Mimic: sent {len(led_commands)} LED commands")
 
                 # estimate wire time to pace the *next* tick safely at 9600
-                nb = self._line_bytes(telemetry_cmd + "\n")
+                # Count the LED lines too: they're ~1/3 of each tick's bytes, and
+                # leaving them out let ticks outrun the 9600 bps link (~960 B/s),
+                # filling the port buffer until writes stalled.
+                nb = self._line_bytes(telemetry_cmd + "\n") + sum(
+                    self._line_bytes(cmd + "\n") for cmd in led_commands)
                 min_gap = self._min_gap(nb)
 
                 # Add delay time to the minimum gap calculation
@@ -393,70 +406,55 @@ class MimicScreen(MimicBase):
             self._update_status("Error: checkCrew.py not found")
             return
 
+        helpers = (
+            ("p", iss_telemetry_path),
+            ("TDRSproc", tdrscheck_path),
+            ("VVproc", vvcheck_path),
+            ("crewproc", checkcrew_path),
+        )
         try:
-            app.p = Popen(
-                ["python", str(iss_telemetry_path)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            log_info(f"Started iss_telemetry.py (PID: {app.p.pid})")
-
-            app.TDRSproc = Popen(
-                ["python", str(tdrscheck_path)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            log_info(f"Started TDRScheck.py (PID: {app.TDRSproc.pid})")
-
-            app.VVproc = Popen(
-                ["python", str(vvcheck_path)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            log_info(f"Started VVcheck.py (PID: {app.VVproc.pid})")
-
-            app.crewproc = Popen(
-                ["python", str(checkcrew_path)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            log_info(f"Started checkCrew.py (PID: {app.crewproc.pid})")
-
-            if app.p.poll() is not None:
-                _, stderr = app.p.communicate()
-                log_error(f"iss_telemetry.py failed to start: {stderr}")
-                self._update_status("Error: iss_telemetry.py failed to start")
-                app.p = None
-
-            if app.TDRSproc.poll() is not None:
-                _, stderr = app.TDRSproc.communicate()
-                log_error(f"TDRScheck.py failed to start: {stderr}")
-                self._update_status("Error: TDRScheck.py failed to start")
-                app.TDRSproc = None
-
-            if app.VVproc.poll() is not None:
-                _, stderr = app.VVproc.communicate()
-                log_error(f"VVcheck.py failed to start: {stderr}")
-                self._update_status("Error: VVcheck.py failed to start")
-                app.VVproc = None
-
-            if app.crewproc.poll() is not None:
-                _, stderr = app.crewproc.communicate()
-                log_error(f"checkCrew.py failed to start: {stderr}")
-                self._update_status("Error: checkCrew.py failed to start")
-                app.crewproc = None
-
-            # If all processes started successfully
-            if app.p and app.TDRSproc and app.VVproc and app.crewproc:
-                self._update_status("Telemetry subprocesses started successfully")
-
+            for attr, script in helpers:
+                setattr(app, attr, self._spawn_helper(script))
+            self.telemetry_running = True
+            self._update_status("Telemetry subprocesses started successfully")
+            # Check shortly after launch so a script that crashes on startup is reported
+            Clock.schedule_once(lambda _dt: self._check_helpers(helpers), 3)
         except Exception as exc:
             log_error(f"Failed to start subprocesses: {exc}")
             self._update_status(f"Error starting subprocesses: {exc}")
+
+    @staticmethod
+    def _spawn_helper(script: Path) -> Popen:
+        """
+        Start a helper script with the same interpreter as the GUI.
+
+        Output goes to Logs/<script>.out rather than an unread PIPE: a PIPE
+        nobody reads fills up (~64KB) and then blocks the child forever.
+        """
+        log_dir = Path(__file__).resolve().parents[1] / "Logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with open(log_dir / f"{script.stem}.out", "w") as out:
+            proc = Popen(
+                [sys.executable, str(script)],
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+            )
+        log_info(f"Started {script.name} (PID: {proc.pid})")
+        return proc
+
+    def _check_helpers(self, helpers) -> None:
+        app = App.get_running_app()
+        failed = []
+        for attr, script in helpers:
+            proc = getattr(app, attr, None)
+            if proc is not None and proc.poll() is not None:
+                log_error(f"{script.name} exited early (code {proc.returncode}); "
+                          f"see Logs/{script.stem}.out")
+                setattr(app, attr, None)
+                failed.append(script.name)
+        if failed:
+            self._update_status(f"Error: {', '.join(failed)} stopped - see Logs")
 
     def killproc(self) -> None:
         log_info(f"Kill Proc")
@@ -464,6 +462,9 @@ class MimicScreen(MimicBase):
         Terminates all background processes.
         """
         app = App.get_running_app()
+        # The demo needs telemetry; stopping the connection ends it too
+        if getattr(app, "demo_running", False):
+            app.stop_demo()
         self._update_status("Stopping telemetry subprocesses...")
 
         for name in ("p", "TDRSproc", "VVproc", "crewproc"):
@@ -471,13 +472,22 @@ class MimicScreen(MimicBase):
             if not proc:
                 continue
             try:
-                proc.terminate(); proc.wait(timeout=3)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
                 log_info(f"{name} terminated.")
             except Exception as exc:
                 log_error(f"Failed to kill {name}: {exc}")
             finally:
                 setattr(app, name, None)
 
+        self.telemetry_running = False
+        # Nothing live to send any more: stop transmitting properly (this used
+        # to clear only the flag, leaving the transmit loop running)
+        self.mimic_transmit(False)
         app.mimicbutton = False
         self._update_status("Telemetry subprocesses stopped")
 
@@ -497,7 +507,7 @@ class MimicScreen(MimicBase):
         # Check if we're going to a main screen or a subscreen
         current_screen = screen_manager.current if screen_manager else None
         
-        if current_screen is 'main':
+        if current_screen == 'main':
             # Stop mimic transmission and inform GUI.py
             if self._mimic_active:
                 self._mimic_active = False

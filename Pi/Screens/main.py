@@ -1,6 +1,7 @@
 from __future__ import annotations
 import threading
 import subprocess
+import time
 import pathlib
 import os
 import math
@@ -57,47 +58,89 @@ class MainScreen(Screen):
             return                      # double-click guard
         self._exiting = True
     
+        t0 = time.monotonic()
+        log_info("EXIT pressed")
+        # Grab the app *before* stopping it: app.stop() clears
+        # App._running_app, so get_running_app() in the cleanup thread
+        # returned None and the observer/helpers were silently skipped.
         app = App.get_running_app()
         app.stop()                      # ⇢ window disappears instantly
+        log_info(f"EXIT: app.stop() returned after {time.monotonic() - t0:.2f}s")
     
         # ------------------------------------------------------------
-        # launch daemon thread to finish cleanup in background
+        # finish cleanup in a background thread. It must NOT be a daemon:
+        # once app.run() returns the interpreter only waits for non-daemon
+        # threads, and cleanup stops the (non-daemon) TTY observer first --
+        # a daemon thread would then be killed before it terminates the
+        # helpers, deletes the DBs and reaches os._exit().
         # ------------------------------------------------------------
         threading.Thread(
             target=self._background_cleanup_and_exit,
-            daemon=True
+            args=(app, t0),
+            name="exit-cleanup",
+            daemon=False
         ).start()
     
     
     # ──────────────────────────────────────────────────────────────
-    # runs in a daemon thread; UI already closed
+    # runs in a background thread; UI already closed
     # ──────────────────────────────────────────────────────────────
-    def _background_cleanup_and_exit(self):
-        app = App.get_running_app()
-    
+    def _background_cleanup_and_exit(self, app, t0):
+        def step(msg):
+            log_info(f"EXIT cleanup: {msg} (+{time.monotonic() - t0:.2f}s)")
+
         # 1) stop observer
         observer = getattr(app, "tty_observer", None)
         if observer:
             try:
                 observer.stop()
-                log_info("TTY observer stopped.")
+                step("TTY observer stopped")
             except Exception as exc:
                 log_error(f"Error stopping observer: {exc}")
     
-        # 2) terminate helper subprocesses
-        for attr in (
-            "p", "TDRSproc",
-            "demo_proc", "disco_proc",
-            "htv_proc", "oft2_proc",
-        ):
-            self._terminate_attr(app, attr)
+        # 2) terminate helper subprocesses: signal them all first, then wait
+        #    with one shared deadline (not up to 3s each in turn)
+        procs = {}
+        for attr in ("p", "TDRSproc", "VVproc", "crewproc", "playback_proc"):
+            proc = getattr(app, attr, None)
+            setattr(app, attr, None)
+            if proc is None or proc.poll() is not None:
+                continue
+            try:
+                proc.terminate()
+                procs[attr] = proc
+            except Exception as exc:
+                log_error(f"Failed to terminate {attr}: {exc}")
+        deadline = time.monotonic() + 3
+        for attr, proc in procs.items():
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                log_error(f"{attr} ignored SIGTERM; killing it")
+                proc.kill()
+                proc.wait()
+        step(f"helpers stopped ({', '.join(procs) or 'none running'})")
     
+        # 3) close serial ports with pending I/O discarded; otherwise the
+        #    kernel waits up to 30 s at process exit trying to send it
+        try:
+            from utils.serial import close_ports
+            close_ports()
+            step("serial ports closed")
+        except Exception as exc:
+            log_error(f"Error closing serial ports: {exc}")
+
         # 3) wipe temporary sqlite caches
-        for db in pathlib.Path("/dev/shm").glob("*.db*"):
+        # Only Mimic's own databases (plus -journal/-wal/-shm side files);
+        # /dev/shm is shared with every other program on the system.
+        mimic_dbs = ("iss_telemetry.db", "tdrs.db", "vv.db", "iss_crew.db")
+        shm = pathlib.Path("/dev/shm")
+        for db in (p for name in mimic_dbs for p in shm.glob(name + "*")):
             try:
                 db.unlink()
             except OSError as exc:
                 log_error(f"Could not remove {db}: {exc}")
+        step("temp DBs removed; exiting")
     
         # 4) done – force interpreter exit (bypasses lingering threads)
         os._exit(0)                     # ← never returns
@@ -303,7 +346,16 @@ class MainScreen(Screen):
                         if response.status_code == 200:
                             latest_commit = response.json()['sha']
                             
-                            if latest_commit != local_commit:
+                            # Up to date if GitHub's commit is already in our history
+                            # (equal to HEAD, or we have local commits on top of it).
+                            # Exit code 0 = ancestor; nonzero (incl. "unknown commit"
+                            # because it hasn't been fetched) = an update exists.
+                            is_ancestor = subprocess.run(
+                                ['git', 'merge-base', '--is-ancestor', latest_commit, 'HEAD'],
+                                cwd=repo_path, capture_output=True, timeout=10,
+                            ).returncode == 0
+
+                            if not is_ancestor:
                                 log_info(f"MainScreen: GitHub update available. Local: {local_commit[:8]}, Remote: {latest_commit[:8]}")
                                 return {
                                     'local': local_commit[:8],
@@ -331,43 +383,44 @@ class MainScreen(Screen):
             log_error(f"Error checking GitHub updates: {exc}")
             return None
     
+    # Result of the once-per-session update check: None = not finished yet
+    _github_update_info = None
+    _github_check_started = False
+
     def _check_and_update_github_status(self):
-        """Check for GitHub updates and update status if needed."""
+        """
+        Show the update notice if one is known; otherwise start the check.
+
+        The check (git subprocesses + a GitHub API call) runs once per session
+        in a background thread. It used to run on the UI thread every time the
+        main screen was entered, freezing the UI for up to ~40s when offline
+        and using up GitHub's 60 requests/hour unauthenticated limit.
+        """
+        cls = type(self)
+        if cls._github_update_info is not None:
+            self._show_github_status()
+            return
+        if cls._github_check_started:
+            return
+        cls._github_check_started = True
+
+        def worker():
+            info = self._check_github_updates()
+            cls._github_update_info = info or {}
+            Clock.schedule_once(lambda _dt: self._show_github_status())
+
+        threading.Thread(target=worker, name="github-update-check", daemon=True).start()
+
+    def _show_github_status(self):
+        """Apply the cached update-check result to the status label (UI thread)."""
         try:
-            # Only check if we have a status label
-            if not hasattr(self.ids, 'status_label'):
+            if 'status_label' not in self.ids:
                 return
-            
-            # Check for GitHub updates
-            update_info = self._check_github_updates()
-            
-            if update_info:
-                # There's an update available
-                status_text = f"GitHub update available! Run 'git pull' to update."
+            if type(self)._github_update_info and self.manager and self.manager.current == self.name:
+                status_text = "GitHub update available! Run 'git pull' to update."
                 self.ids.status_label.text = status_text
                 log_info(f"MainScreen: Status updated with GitHub update info: {status_text}")
             else:
-                # No update available - just log it
                 log_info("MainScreen: No GitHub updates available")
-                    
         except Exception as exc:
             log_error(f"Error updating GitHub status: {exc}")
-    
-    
-    # helper stays unchanged
-    @staticmethod
-    def _terminate_attr(app: App, attr_name: str) -> None:
-        proc = getattr(app, attr_name, None)
-        if not proc:
-            return
-        try:
-            proc.terminate()
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        except Exception as exc:
-            log_error(f"Failed to terminate {attr_name}: {exc}")
-        finally:
-            setattr(app, attr_name, None)
-            log_info(f"{attr_name} terminated.")

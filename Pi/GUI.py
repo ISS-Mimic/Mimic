@@ -16,11 +16,25 @@ def parse_arguments():
                        help='Suppress all logging output')
     parser.add_argument('--console-logging', action='store_true',
                        help='Enable console logging in addition to file logging')
-    
-    return parser.parse_args()
+    parser.add_argument('--config', action='store_true', default=False,
+                       help='use config.json to manually specify serial ports to use')
+    parser.add_argument('--tour', metavar='DIR', default=None,
+                       help='layout check: show each screen, save a screenshot '
+                            'of it to DIR/<screen>.png, then exit')
+    parser.add_argument('--screens', metavar='A,B,...', default=None,
+                       help='with --tour: only these screen names (default: all)')
+    parser.add_argument('--show-hidden', action='store_true',
+                       help='with --tour: make hidden (opacity 0) images visible '
+                            'before each screenshot, to check overlay placement')
 
-# Parse arguments and set environment variables for logger configuration
-args = parse_arguments()
+    # parse_known_args so Kivy-specific args are left for Kivy to handle
+    return parser.parse_known_args()
+
+# Parse arguments and set environment variables for logger configuration.
+# Strip our own flags from sys.argv so Kivy (which parses sys.argv on import)
+# only sees arguments it understands.
+args, kivy_args = parse_arguments()
+sys.argv[1:] = kivy_args
 
 if args.debug or args.verbose:
     os.environ['MIMIC_LOG_LEVEL'] = 'INFO'
@@ -37,34 +51,21 @@ if args.console_logging:
     #print("Console logging enabled")
 
 # Now import the rest of the modules
-import os.path as op
-
-import os # used to remove database on program exit; also used for importing config.json
 os.environ["KIVY_NO_CONSOLELOG"] = "1"   # Kivy: no automatic console handler
 os.environ["KIVY_LOG_LEVEL"]    = "error"  # (< INFO is ignored without handler,
 
-from datetime import datetime, timedelta #used for time conversions and logging timestamps
-from dateutil.relativedelta import relativedelta
-import datetime as dtime #this is different from above for... reasons?
-import threading, subprocess #used for background monitoring of USB ports for playback data
-import time #used for time
-import math #used for math
-import glob #used to parse serial port names
-import sqlite3 #used to access ISS telemetry database
-import pytz #used for timezone conversion in orbit pass predictions
-from bs4 import BeautifulSoup #used to parse webpages for data (EVA stats, ISS TLE)
-import ephem #used for TLE orbit information on orbit screen
-import serial #used to send data over serial to arduino
-import json # used for serial port config and storing TLEs and crew info
-import argparse
-import sys
 import os.path as op #use for getting mimic directory
+import json # used for serial port config
+import pathlib
 from pathlib import Path
-import pathlib, sys, signal
-import math
-import time
-from datetime import datetime
+import sqlite3 #used to access ISS telemetry database
+import serial #used to send data over serial to arduino
+# Not used directly here, but imported at startup so a missing dependency
+# fails immediately with a clear ImportError instead of inside a screen.
 from dateutil.relativedelta import relativedelta
+import pytz
+from bs4 import BeautifulSoup
+import ephem
 
 # Conditional import for pyudev (Linux only)
 try:
@@ -78,17 +79,18 @@ except ImportError:
     class Monitor: pass
     class MonitorObserver: pass
 
-# This is here because Kivy gets upset if you pass in your own non-Kivy args
 CONFIG_FILE_PATH = os.path.join(os.path.dirname(__file__), "config.json")
-parser = argparse.ArgumentParser(description='ISS Mimic GUI. Arguments listed below are non-Kivy arguments.')
-parser.add_argument(
-        '--config', action='store_true',
-        help='use config.json to manually specify serial ports to use',
-        default=False)
-args, kivy_args = parser.parse_known_args()
-sys.argv[1:] = kivy_args
 USE_CONFIG_JSON = args.config
 
+
+# Fullscreen "1" opens an 800x480 window that the Wayland compositor only
+# stretches to the panel's resolution ~1 s later, after build() has created
+# every screen at the wrong scale. "auto" opens it at the desktop resolution
+# straight away (800x480 on the 7" panel, 1920x1080 on larger ones), so
+# MainApp._apply_ui_scale sees the real size. Windowed (0) is left alone.
+from kivy.config import Config
+if Config.get('graphics', 'fullscreen').strip().lower() in ('1', 'true', 'yes'):
+    Config.set('graphics', 'fullscreen', 'auto')
 
 from kivy.app import App
 from kivy.lang import Builder
@@ -101,7 +103,12 @@ from kivy.uix.screenmanager import ScreenManager, Screen, SwapTransition, NoTran
 from kivy.uix.popup import Popup
 from kivy.uix.label import Label
 from functools import partial
-from kivy.network.urlrequest import UrlRequest
+
+# GUI.py runs as __main__; register it as "GUI" too so `import GUI`
+# (utils/serial.py) reuses this module instead of re-executing it, which
+# would re-open every serial port and start a second device monitor.
+if __name__ == '__main__':
+    sys.modules.setdefault('GUI', sys.modules['__main__'])
 
 import Screens as screens
 from utils.logger import log_info, log_error
@@ -111,6 +118,9 @@ mimic_directory = op.abspath(op.join(__file__, op.pardir, op.pardir, op.pardir))
 
 # Constants
 SERIAL_SPEED = 9600
+# Short finite write timeout: 0 makes pyserial 3.5 spin forever when an
+# Arduino stops reading (see utils/serial.py), freezing the UI thread.
+from utils.serial import WRITE_TIMEOUT as SERIAL_WRITE_TIMEOUT, drain_input
 
 os.environ['KIVY_GL_BACKEND'] = 'gl' #need this to fix a kivy segfault that occurs with python3 for some reason
 
@@ -138,20 +148,16 @@ def probe_internet(callback, timeout=1.0) -> None:
 def remove_tty_device(name_to_remove):
     """ Removes tty device from list of serial ports. """
     global SERIAL_PORTS, OPEN_SERIAL_PORTS
-    try:
+    if name_to_remove in SERIAL_PORTS:
         SERIAL_PORTS.remove(name_to_remove)
-        idx_to_remove = -1
-        for x in range(len(OPEN_SERIAL_PORTS)):
-            if name_to_remove in str(OPEN_SERIAL_PORTS[x]):
-                idx_to_remove = x
-        if idx_to_remove != -1:
-            del OPEN_SERIAL_PORTS[idx_to_remove]
-            log_str = "Removed %s." % name_to_remove
-            log_info(log_str)
-            log_info(log_str)
-    except ValueError:
-        # Not printing anything because it sometimes tries too many times and is irrelevant
-        pass
+    # Match on the exact port name and close the handle so the fd isn't leaked
+    for port in [p for p in OPEN_SERIAL_PORTS if p.port == name_to_remove]:
+        OPEN_SERIAL_PORTS.remove(port)
+        try:
+            port.close()
+        except Exception:
+            pass  # device is already gone; nothing more to do
+        log_info("Removed %s." % name_to_remove)
 
 def add_tty_device(name_to_add):
     """ Adds tty device to list of serial ports after it successfully opens. """
@@ -159,7 +165,7 @@ def add_tty_device(name_to_add):
     if name_to_add not in SERIAL_PORTS:
         try:
             SERIAL_PORTS.append(name_to_add)
-            OPEN_SERIAL_PORTS.append(serial.Serial(SERIAL_PORTS[-1], SERIAL_SPEED, write_timeout=0.5, timeout=0))
+            OPEN_SERIAL_PORTS.append(serial.Serial(SERIAL_PORTS[-1], SERIAL_SPEED, write_timeout=SERIAL_WRITE_TIMEOUT, timeout=0))
             log_str = "Added and opened %s." % name_to_add
             log_info(log_str)
         except IOError as e:
@@ -240,7 +246,7 @@ def open_serial_ports(serial_ports):
     global OPEN_SERIAL_PORTS
     try:
         for s in serial_ports:
-            OPEN_SERIAL_PORTS.append(serial.Serial(s, SERIAL_SPEED, write_timeout=0, timeout=0))
+            OPEN_SERIAL_PORTS.append(serial.Serial(s, SERIAL_SPEED, write_timeout=SERIAL_WRITE_TIMEOUT, timeout=0))
     except (OSError, serial.SerialException) as e:
         if USE_CONFIG_JSON:
             log_info("\nNot all serial ports were detected. Check config.json for accuracy.\n\n%s" % e)
@@ -402,7 +408,7 @@ class MainApp(App):
         # Process variables
         self.p = None
         self.p2 = None
-        self.tty_observer = None
+        self.tty_observer = TTY_OBSERVER  # stopped by MainScreen's EXIT cleanup
 
         self.mimic_directory = mimic_directory
         
@@ -419,9 +425,40 @@ class MainApp(App):
         conn, c = get_telemetry_connection()
         return c
 
+    # Resolution the layouts were designed on (the official 7" touchscreen).
+    DESIGN_SIZE = (800, 480)
+
+    def _apply_ui_scale(self) -> None:
+        """
+        Make dp()/sp() grow with the display.
+
+        Positions and most sizes in the kv files are fractions of the screen,
+        so they already scale. Fonts, however, are mostly written as
+        min(self.height * k, dp(N)): the dp(N) cap is a fixed pixel size, so
+        on a 1920x1080 panel text stopped growing and looked tiny. Scaling
+        the dp unit by (screen / design size) keeps every cap, padding and
+        spacing proportional, and leaves the 7" display exactly as before
+        (scale 1.0). Override with MIMIC_UI_SCALE=<factor> if needed.
+        """
+        from kivy.metrics import Metrics
+        w, h = Window.size
+        dw, dh = self.DESIGN_SIZE
+        scale = min(w / dw, h / dh)
+        override = os.environ.get("MIMIC_UI_SCALE")
+        if override:
+            try:
+                scale = float(override)
+            except ValueError:
+                log_error(f"Ignoring invalid MIMIC_UI_SCALE={override!r}")
+        scale = max(0.5, scale)
+        Metrics.density = scale
+        log_info(f"UI scale {scale:.3f} for window {w}x{h}")
+
     def build(self):
         try:
             log_info("Starting build process...")
+            # Must run before any screen is created: kv rules read dp() then
+            self._apply_ui_scale()
             # 1. instantiate once, store in a dict
             log_info("Creating screens...")
             self.screens = {}
@@ -464,10 +501,17 @@ class MainApp(App):
             log_info("Scheduling update functions...")
             Clock.schedule_interval(self.update_signal_status, 1) #all telemetry wil refresh and get pushed to arduinos every half second!
             Clock.schedule_interval(self.updateArduinoCount, 5) #update arduino count every 5 seconds
+            self._start_flash_events()
+            # Discard Arduino output we never read, so it can't back up and
+            # stall our writes (see utils/serial.drain_input)
+            Clock.schedule_interval(lambda _dt: drain_input(OPEN_SERIAL_PORTS), 1)
             Clock.schedule_interval(self._schedule_internet_probe,
                                     self.INTERNET_POLL_S) # check for active internet connection
 
             log_info("All functions scheduled")
+            if args.tour:
+                Clock.schedule_once(lambda _dt: self._run_tour(), 3)
+
             log_info("Build process completed successfully")
             return root
             
@@ -479,6 +523,124 @@ class MainApp(App):
             error_label = Label(text=f'Error loading application:\n{str(e)}')
             return error_label
 
+    def _run_tour(self) -> None:
+        """--tour: screenshot every screen (for checking layouts on each
+        display size), then exit."""
+        out = Path(args.tour).expanduser().resolve()
+        out.mkdir(parents=True, exist_ok=True)
+        names = list(self.screens)
+        if args.screens:
+            wanted = [n.strip() for n in args.screens.split(",") if n.strip()]
+            names = [n for n in wanted if n in self.screens]
+        log_info(f"Tour: {len(names)} screens -> {out}, window {Window.size}")
+
+        def shoot(i):
+            if i >= len(names):
+                from utils.serial import close_ports
+                if TTY_OBSERVER is not None:
+                    TTY_OBSERVER.stop()
+                close_ports()
+                os._exit(0)
+            name = names[i]
+            self.root.current = name
+
+            def reveal(_dt):
+                # Overlays (docked vehicles, etc.) stay at opacity 0 until
+                # live data arrives; show them so their placement can be checked
+                from kivy.uix.image import Image as KvImage
+                for w in self.screens[name].walk():
+                    if isinstance(w, KvImage) and w.opacity == 0:
+                        w.opacity = 1
+            if args.show_hidden:
+                Clock.schedule_once(reveal, 1.5)
+
+            def capture(_dt):
+                target = out / f"{name}.png"
+                target.unlink(missing_ok=True)
+                # Window.screenshot appends a counter: <name>0001.png
+                saved = Window.screenshot(name=str(target))
+                if saved:
+                    Path(saved).replace(target)
+                Clock.schedule_once(lambda _dt: shoot(i + 1), 0)
+            Clock.schedule_once(capture, 2.5)   # let on_enter/images settle
+        shoot(0)
+
+    # ---- demo mode (#503) ---------------------------------------------------
+    # Started from the Mimic screen's Demo button, after the user has (if they
+    # want) calibrated the motors and started transmitting. Cycles through the
+    # telemetry screens reachable from the Mimic screen, in button order.
+    DEMO_SCREENS = ("iss", "eps", "crew", "ct", "eva_main", "tcs", "eclss",
+                    "rs", "gnc", "orbit", "robo", "cdh", "vv", "usos", "science")
+    DEMO_DWELL_S = 20.0          # time on each screen
+    DEMO_IDLE_RESUME_S = 60.0    # after a touch, resume once left alone this long
+
+    demo_running = BooleanProperty(False)
+
+    def toggle_demo(self) -> None:
+        if self.demo_running:
+            self.stop_demo()
+        else:
+            self.start_demo()
+
+    def start_demo(self) -> None:
+        if self.demo_running:
+            return
+        self._demo_names = [n for n in self.DEMO_SCREENS if n in self.screens]
+        if not self._demo_names:
+            return
+        self._demo_index = -1
+        self._demo_event = None
+        self._demo_resume = None
+
+        # The screens only show data with the telemetry scripts running
+        mimic = self.screens.get("mimic")
+        if mimic is not None and not self._proc_running(getattr(self, "p", None)):
+            try:
+                mimic.startproc()
+            except Exception as exc:
+                log_error(f"Demo: could not start telemetry: {exc}")
+
+        self.demo_running = True
+        log_info(f"Demo started: {len(self._demo_names)} screens, "
+                 f"{self.DEMO_DWELL_S:.0f} s each")
+        # Bound after the button's own touch has been handled
+        Window.bind(on_touch_down=self._demo_touched)
+        self._demo_next()
+
+    def stop_demo(self) -> None:
+        if not self.demo_running:
+            return
+        self.demo_running = False
+        Window.unbind(on_touch_down=self._demo_touched)
+        for ev in (self._demo_event, self._demo_resume):
+            if ev is not None:
+                ev.cancel()
+        self._demo_event = self._demo_resume = None
+        log_info("Demo stopped")
+
+    def _demo_next(self, _dt=0) -> None:
+        if not self.demo_running:
+            return
+        self._demo_resume = None
+        self._demo_index = (self._demo_index + 1) % len(self._demo_names)
+        self.root.current = self._demo_names[self._demo_index]
+        self._demo_event = Clock.schedule_once(self._demo_next, self.DEMO_DWELL_S)
+
+    def _demo_touched(self, *_args) -> None:
+        """Someone is using the screen: pause cycling until it has been left
+        alone for DEMO_IDLE_RESUME_S, then carry on from the next screen.
+        (Stop Demo on the Mimic screen ends it.)"""
+        if not self.demo_running:
+            return
+        if self._demo_event is not None:
+            self._demo_event.cancel()
+            self._demo_event = None
+        if self._demo_resume is not None:
+            self._demo_resume.cancel()
+        self._demo_resume = Clock.schedule_once(self._demo_next,
+                                                self.DEMO_IDLE_RESUME_S)
+        # don't consume the touch: buttons must still work
+
     def _schedule_internet_probe(self, _dt) -> None:
         # Callbacks run async; keep lambda tiny.
         probe_internet(self._on_internet_result)
@@ -489,7 +651,8 @@ class MainApp(App):
         self.internet = is_up
 
         if is_up:
-            self.signal_acquired()
+            # Show the real ISS signal state rather than assuming "acquired"
+            self.update_signal_status(0)
         else:
             self.signal_client_offline()
 
@@ -577,38 +740,61 @@ class MainApp(App):
                 ids.arduino.source = offline_source
 
     
-    def flashROBObutton(self, instance):
-        #log_info("Function call - flashRobo")
+    # ---- button flashing for live events (#17 / #687) ---------------------
+    # Each rule: (name, predicate(app) -> bool, [(screen, button id), ...]).
+    # While a rule's predicate is true its buttons blink, pointing visitors
+    # to the screen where the event is happening. Add new events here.
+    FLASH_COLOR = (0, 0, 1, 1)        # blue tint, as the old flash used
+    FLASH_PERIOD_S = 0.5
+    EVA_CREWLOCK_MMHG = 740.0         # normal cabin is ~755-760 mmHg
 
-        self.screens["mimic"].ids.Robo_button.background_color = (0, 0, 1, 1)
-        def reset_color(*args):
-            self.screens["mimic"].ids.Robo_button.background_color = (1, 1, 1, 1)
-        Clock.schedule_once(reset_color, 0.5)
-    
-    def flashUS_EVAbutton(self, instance):
-        #log_info("Function call - flashUS_EVA")
+    @staticmethod
+    def _eva_crewlock_depressed(app) -> bool:
+        """US EVA: the crewlock is being (or has been) depressurised."""
+        p = getattr(app, "crewlock_pres", None)
+        # 0 / None is "no data yet", not vacuum
+        return p is not None and 0 < p < app.EVA_CREWLOCK_MMHG
 
-        self.screens["eva_main"].ids.US_EVA_Button.background_color = (0, 0, 1, 1)
-        def reset_color(*args):
-            self.screens["eva_main"].ids.US_EVA_Button.background_color = (1, 1, 1, 1)
-        Clock.schedule_once(reset_color, 0.5)
+    FLASH_RULES = (
+        ("US EVA", _eva_crewlock_depressed.__func__,
+         (("mimic", "EVA_button"), ("eva_main", "US_EVA_Button"))),
+    )
 
-    def flashRS_EVAbutton(self, instance):
-        #log_info("Function call - flashRS_EVA")
+    def _start_flash_events(self) -> None:
+        self._flash_targets: set = set()
+        self._flash_active: set = set()
+        self._flash_on = False
+        Clock.schedule_interval(self._check_flash_events, 2)
+        Clock.schedule_interval(self._flash_tick, self.FLASH_PERIOD_S)
 
-        self.screens["eva_main"].ids.RS_EVA_Button.background_color = (0, 0, 1, 1)
-        def reset_color(*args):
-            self.screens["eva_main"].ids.RS_EVA_Button.background_color = (1, 1, 1, 1)
-        Clock.schedule_once(reset_color, 0.5)
+    def _set_button_tint(self, screen: str, button: str, color) -> None:
+        scr = self.screens.get(screen)
+        if scr is not None and button in scr.ids:
+            scr.ids[button].background_color = color
 
-    def flashEVAbutton(self, instance):
-        #log_info("Function call - flashEVA")
+    def _check_flash_events(self, _dt=0) -> None:
+        targets, active = set(), set()
+        for name, predicate, buttons in self.FLASH_RULES:
+            try:
+                if predicate(self):
+                    active.add(name)
+                    targets.update(buttons)
+            except Exception as exc:
+                log_error(f"Flash rule {name} failed: {exc}")
+        if active != self._flash_active:
+            log_info(f"Flashing buttons for: {', '.join(sorted(active)) or 'nothing'}")
+            self._flash_active = active
+        for screen, button in self._flash_targets - targets:
+            self._set_button_tint(screen, button, (1, 1, 1, 1))
+        self._flash_targets = targets
 
-        self.screens["mimic"].ids.EVA_button.background_color = (0, 0, 1, 1)
-        def reset_color(*args):
-            self.screens["mimic"].ids.EVA_button.background_color = (1, 1, 1, 1)
-        Clock.schedule_once(reset_color, 0.5)
-
+    def _flash_tick(self, _dt=0) -> None:
+        if not self._flash_targets:
+            return
+        self._flash_on = not self._flash_on
+        color = self.FLASH_COLOR if self._flash_on else (1, 1, 1, 1)
+        for screen, button in self._flash_targets:
+            self._set_button_tint(screen, button, color)
 
     def changeColors(self, r, g, b, *_) -> None:
         """
@@ -703,11 +889,14 @@ class MainApp(App):
         - Avoids relying on implicit SQLite row ordering.
         - Compares AOS numerically.
         """
+        self.telemetry_aos = None  # set below once AOS is known
+        self.crewlock_pres = None
         try:
             # Get a fresh connection to the telemetry database
             conn, c = get_telemetry_connection()
             if not conn or not c:
                 log_error("Failed to get telemetry database connection")
+                self._broadcast_status("Telemetry database unavailable")
                 return
                 
             # Fetch Lightstreamer and AOS directly by label
@@ -727,9 +916,19 @@ class MainApp(App):
             # iss_telemetry writes 0/1/2 here
             aos_val = int(float(row[0]))  # robust if stored as '0', '0.0', etc.
 
+            # For event flashing (US EVA). Only meaningful with live data.
+            c.execute("SELECT Value FROM telemetry WHERE Label = 'crewlock_pres'")
+            row = c.fetchone()
+            crewlock = float(row[0]) if row and row[0] not in (None, "") else None
+
         except Exception as e:
             log_error(f"Error getting telemetry values: {e}")
             return
+
+        # Shared with screens (e.g. Orbit's AOS timer): None unless live
+        # telemetry is subscribed, else 0/1/2 as written by iss_telemetry.
+        self.telemetry_aos = aos_val if sub_status == "Subscribed" else None
+        self.crewlock_pres = crewlock if sub_status == "Subscribed" else None
 
         # Only react when we’re actually subscribed
         if sub_status == "Subscribed":
@@ -742,6 +941,119 @@ class MainApp(App):
                 self.signal_stale()
         else:
             self.signal_unsubscribed()
+
+        self._broadcast_status(self._compose_status(sub_status, aos_val))
+
+    # ---- shared status bar (#688) -----------------------------------------
+    # These screens write their own status_label text; all others get the
+    # shared telemetry/Arduino status below.
+    OWN_STATUS_SCREENS = {'main', 'manualcontrol', 'led', 'playback',
+                          'settings', 'mimic'}
+
+    @staticmethod
+    def _proc_running(proc) -> bool:
+        return proc is not None and proc.poll() is None
+
+    def _compose_status(self, sub_status: str, aos_val: int) -> str:
+        """One-line summary of where the data on screen is coming from."""
+        if self._proc_running(getattr(self, "playback_proc", None)):
+            text = "Playback - showing recorded data, not live"
+        elif self.internet is False:
+            text = "No internet - live telemetry unavailable"
+        elif not self._proc_running(getattr(self, "p", None)):
+            text = "Telemetry not running - start it from the Mimic screen"
+        elif sub_status != "Subscribed":
+            text = "Connecting to ISS live telemetry..."
+        elif aos_val == 1:
+            text = "Live ISS telemetry (AOS)"
+        elif aos_val == 0:
+            text = "Loss of signal (LOS) - showing last received data"
+        else:
+            text = "Telemetry stale - showing last received data"
+
+        if self.mimicbutton:
+            n = len(SERIAL_PORTS)
+            text += f"  |  Transmitting to {n} Arduino{'s' if n != 1 else ''}"
+        return text
+
+    def _broadcast_status(self, text: str) -> None:
+        if text == getattr(self, "_last_status", None):
+            return
+        self._last_status = text
+        for name, scr in self.screens.items():
+            if name in self.OWN_STATUS_SCREENS:
+                continue
+            label = scr.ids.get("status_label")
+            if label is not None:
+                label.text = text
+
+HELPER_SCRIPTS = ("iss_telemetry.py", "TDRScheck.py", "VVcheck.py", "checkCrew.py")
+
+def stop_leftover_helpers() -> None:
+    """Stop telemetry helper scripts left running by an earlier GUI that
+    crashed or was killed. They keep the /dev/shm databases open, and
+    database_initialize then fails to recreate them ("disk I/O error"), so
+    the app wouldn't start. Linux only (/proc); our own user's processes only.
+    Helpers whose parent is a still-running GUI.py are left alone."""
+    import signal, time
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return
+    me, uid = os.getpid(), os.getuid()
+
+    def cmdline(pid: str) -> list[str]:
+        try:
+            return (proc / pid / "cmdline").read_bytes().decode(errors="replace").split("\0")
+        except OSError:
+            return []
+
+    def parent(pid: str) -> str:
+        try:
+            # field 4 of /proc/<pid>/stat; comm (field 2) may contain spaces
+            return (proc / pid / "stat").read_text().rsplit(")", 1)[1].split()[1]
+        except (OSError, IndexError):
+            return ""
+
+    leftovers = []
+    for d in proc.iterdir():
+        pid = d.name
+        if not pid.isdigit() or int(pid) == me:
+            continue
+        try:
+            if d.stat().st_uid != uid:
+                continue
+        except OSError:
+            continue
+        args = cmdline(pid)
+        if not args or "python" not in Path(args[0]).name:
+            continue
+        script = next((Path(a).name for a in args[1:2]), "")
+        if script not in HELPER_SCRIPTS:
+            continue
+        ppid = parent(pid)
+        if ppid and ppid != "1" and any(Path(a).name == "GUI.py" for a in cmdline(ppid)):
+            continue  # belongs to a GUI that is still running
+        leftovers.append((int(pid), script))
+
+    if not leftovers:
+        return
+    log_info(f"Stopping helpers left over from a previous run: {leftovers}")
+    print(f"Stopping helpers left over from a previous run: {[s for _, s in leftovers]}")
+    for pid, _ in leftovers:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and any((proc / str(pid)).exists() for pid, _ in leftovers):
+        time.sleep(0.1)
+    for pid, script in leftovers:
+        if (proc / str(pid)).exists():
+            log_error(f"{script} (PID {pid}) ignored SIGTERM; killing it")
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
 
 if __name__ == '__main__':
     try:
@@ -759,6 +1071,7 @@ if __name__ == '__main__':
         print("run: \"python GUI.py --debug\" to enable debug logging")
         print(f"=====================")
         
+        stop_leftover_helpers()  # before the databases are recreated
         import database_initialize # create and populate database script
         log_info("Starting ISS Mimic Program")
         log_info("Mimic Program Directory: " + mimic_directory + "/Mimic/Pi")
@@ -767,12 +1080,33 @@ if __name__ == '__main__':
         # Create the app and run it
         app = MainApp()
         log_info("MainApp created successfully")
-        app.run()
-        log_info("Application finished normally")
-        
+        try:
+            app.run()
+            log_info("Application finished normally")
+        except KeyboardInterrupt:
+            log_info("Interrupted (Ctrl-C / SIGINT), shutting down")
+        finally:
+            # The EXIT button runs MainScreen's cleanup in a thread that ends
+            # in os._exit(). Any other way out (window closed, SIGTERM,
+            # Ctrl-C) used to hang forever: the serial hot-plug observer is a
+            # non-daemon thread, so Python waited for it, and helper
+            # processes were left running. Run the same cleanup for those
+            # exits too (in `finally`, so an exception out of run() can't
+            # skip it).
+            main_screen = getattr(app, "screens", {}).get("main")
+            if main_screen is not None and not getattr(main_screen, "_exiting", False):
+                import time
+                main_screen._exiting = True
+                main_screen._background_cleanup_and_exit(app, time.monotonic())
+            elif main_screen is None and TTY_OBSERVER is not None:
+                TTY_OBSERVER.stop()
+
     except Exception as e:
         log_error(f"Fatal error during startup: {e}")
         traceback.print_exc()
         
-        # Keep the console open so the user can see the error
-        input("Press Enter to exit...")
+        # Keep the console open so the user can see the error -- but only when
+        # there is a console; under autostart this would hang forever.
+        if sys.stdin is not None and sys.stdin.isatty():
+            input("Press Enter to exit...")
+        sys.exit(1)
