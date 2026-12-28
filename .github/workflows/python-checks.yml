@@ -41,3 +41,19 @@ jobs:
       - run: pip install ruff==0.17.8
       # Only rules for real errors, no style rules
       - run: ruff check --isolated --select E9,F63,F7,F82 .
+
+  kivy:
+    name: Kivy screens
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            *.kv
+            scripts/check_kv.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install kivy==2.3.2
+      - run: python scripts/check_kv.py
