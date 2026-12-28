@@ -63,7 +63,7 @@ class MainListener:
 
     def onItemUpdate(self, update):
         global EVAmessagesent, stationmode, Pressuremessage1sent, Pressuremessage1unsent, Pressuremessage2sent, Pressuremessage2unsent, Pressuremessage3sent, Pressuremessage3unsent, firstrun, ptrrj, strrj, first_update_status, ptrrj_prev_values, strrj_prev_values, rs_docking_message
-        global old_att_man, old_z1, old_mt_site, old_station_mode, old_pump, old_strrj, old_ptrrj, old_psarj, old_ssarj, old_ssrms_base, old_lee, old_spdm_base, old_gnc, old_uhf1, old_uhf2, old_sm_flag_value, old_kurs_distance
+        global old_att_man, old_z1, old_mt_site, old_station_mode, old_pump, old_strrj, old_ptrrj, old_psarj, old_ssarj, old_ssrms_base, old_lee, old_spdm_base, old_gnc, old_uhf1, old_uhf2, old_sm_flag_value, old_kurs_distance, old_iss_mass
 
         if firstrun:
             self.send_discord_message("**Telemetry Webhook Active**")
@@ -78,7 +78,7 @@ class MainListener:
                 print(messages)
                 try:
                     self.send_discord_message(messages)
-                except exception as e:
+                except Exception as e:
                     print(e)
             elif isinstance(messages, list):
                 print("list")
@@ -95,6 +95,8 @@ class MainListener:
         # Ignore the first update for each item
         if item_name not in first_update_status:
             first_update_status[item_name] = True
+            if item_name == "USLAB000039":
+                old_iss_mass = float(value)  # starting point for the ISS mass change alert
             return
 
         #Updates on what worksite the MT is at - checked good
@@ -450,11 +452,12 @@ class MainListener:
                 message = uhf2_modes[int(value)]
                 send_message("**ISS UHF2 Power Status Change**", message)
         
-        elif item_name == "USLAB000039" and old_iss_mass != value: #ISS mass
+        elif item_name == "USLAB000039" and old_iss_mass != float(value): #ISS mass
+            value = float(value)
             mass_diff = value - old_iss_mass
             old_iss_mass = value
             print("iss mass")
-            send_message("**ISS Mass Change Alert**", f"The ISS Reported Mass has increased by **{mass_diff:.2f}** to **{value:.2f}** kilograms!")
+            send_message("**ISS Mass Change Alert**", f"The ISS Reported Mass has changed by **{mass_diff:+.2f}** to **{value:.2f}** kilograms!")
 
 
     def send_discord_message(self, message):
