@@ -1,0 +1,93 @@
+# .github/workflows/arduino-checks.yml
+name: Arduino checks
+
+on:
+  pull_request:
+    paths: ["**.ino", "**.h", "**.cpp", ".github/workflows/arduino-checks.yml"]
+  push:
+    branches: [main]
+    paths: ["**.ino", "**.h", "**.cpp", ".github/workflows/arduino-checks.yml"]
+
+permissions:
+  contents: read            # read-only, no secrets needed
+
+jobs:
+  compile:
+    name: Compile for ${{ matrix.board }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # One entry per board, with the sketches that must compile for it.
+        # A sketch can be listed under several boards.
+        include:
+          - board: Metro M0
+            fqbn: adafruit:samd:adafruit_metro_m0
+            core: adafruit:samd@1.7.17
+            sketches: |
+              Arduino/Ard_PortBGAs_r18
+              Arduino/Ard_SARJs_TRRJs_r18
+              Arduino/Ard_StbdBGAs_r18
+              Arduino/Mimic_LED_Controller
+              EXTRAs/Mini/Arduino_Mini/Mimic_Mini
+          - board: Uno
+            fqbn: arduino:avr:uno
+            core: arduino:avr@1.8.8
+            sketches: |
+              Arduino/Mimic_LED_Controller
+              Arduino/MIMIC_Extras/SASA
+              Arduino/MIMIC_Extras/SGANT
+              EXTRAs/Mini/Arduino_Mini/Mimic_Mini
+          - board: Mega
+            fqbn: arduino:avr:mega
+            core: arduino:avr@1.8.8
+            sketches: |
+              Arduino/Mimic_LED_Controller
+              Arduino/MIMIC_Extras/Mimic_Light
+              Arduino/MIMIC_Extras/SASA
+              Arduino/MIMIC_Extras/SGANT
+          - board: OpenRB-150
+            fqbn: OpenRB-150:samd:OpenRB-150
+            core: OpenRB-150:samd@0.2.1
+            sketches: |
+              EXTRAs/EduMimic/Arduino_EduMimic/Mimic_Dynamixel
+    env:
+      ARDUINO_BOARD_MANAGER_ADDITIONAL_URLS: >-
+        https://adafruit.github.io/arduino-board-index/package_adafruit_index.json
+        https://raw.githubusercontent.com/ROBOTIS-GIT/OpenRB-150/master/package_openrb_index.json
+      FQBN: ${{ matrix.fqbn }}
+      CORE: ${{ matrix.core }}
+      SKETCHES: ${{ matrix.sketches }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            *.ino
+            *.h
+            *.cpp
+          sparse-checkout-cone-mode: false
+      - uses: arduino/setup-arduino-cli@v2
+        with:
+          version: "1.6.1"
+      - name: Install the board and the libraries
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install "$CORE"
+          # FastLED 3.6.0 is the version in the wiki's Arduino Setup Guide
+          arduino-cli lib install \
+            "Adafruit Motor Shield V2 Library@1.1.4" \
+            "Adafruit NeoPixel@1.16.0" \
+            "Adafruit PWM Servo Driver Library@3.0.3" \
+            "Adafruit TiCoServo@1.0.6" \
+            "Dynamixel2Arduino@0.8.2" \
+            "Encoder@1.4.4" \
+            "FastLED@3.6.0" \
+            "Servo@1.3.0"
+      - name: Compile the sketches
+        run: |
+          failed=0
+          for sketch in $SKETCHES; do
+            echo "== $sketch"
+            arduino-cli compile --fqbn "$FQBN" "$sketch" || { echo "::error::$sketch does not compile for this board"; failed=1; }
+          done
+          exit $failed
