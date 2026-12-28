@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISS Mimic - 3D station</title>
+<style>
+  :root { --bg:#0c111b; --panel:#141b29; --line:#2a3549; --text:#e9eef7; --soft:#a3b0c6; --accent:#7cc4ff; --ok:#4cc38a; --warn:#f0b429; --bad:#ff8577; }
+  * { box-sizing:border-box; }
+  html, body { height:100%; margin:0; }
+  body { display:grid; grid-template-columns:minmax(0,1fr) 340px; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, "Segoe UI", Roboto, sans-serif; }
+  #stage { position:relative; overflow:hidden; min-height:0; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; display:block; cursor:grab; touch-action:none; }
+  canvas:active { cursor:grabbing; }
+  canvas:focus-visible, button:focus-visible, input:focus-visible, a:focus-visible, summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .label { position:absolute; left:0; top:0; padding:1px 6px; border-radius:4px; background:rgba(12,17,27,.78); color:var(--text); font-size:13px; font-weight:600; pointer-events:none; white-space:nowrap; will-change:transform; }
+  .no-labels .label { display:none; }
+  #views { position:absolute; left:16px; bottom:16px; display:flex; flex-wrap:wrap; gap:8px; max-width:calc(100% - 150px); }
+  #axes { position:absolute; right:8px; bottom:8px; width:156px; height:112px; pointer-events:none; }
+  #axes text { font-size:11px; fill:var(--text); text-anchor:middle; dominant-baseline:middle; }
+  button { font:inherit; color:var(--text); background:#1d273a; border:1px solid var(--line); border-radius:6px; padding:6px 12px; cursor:pointer; }
+  button:hover { background:#263349; }
+  button[aria-pressed="true"] { border-color:var(--accent); }
+  #panel { background:var(--panel); border-left:1px solid var(--line); padding:18px 18px 24px; overflow-y:auto; }
+  h1 { font-size:20px; line-height:1.25; margin:0 0 12px; }
+  #status { border-left:4px solid var(--soft); padding:2px 0 2px 12px; margin-bottom:14px; min-height:70px; }
+  #status b { display:block; }
+  #status span { color:var(--soft); font-size:14px; }
+  #status[data-state="live"] { border-color:var(--ok); }
+  #status[data-state="lost"], #status[data-state="manual"] { border-color:var(--warn); }
+  #status[data-state="old"], #status[data-state="offline"] { border-color:var(--bad); }
+  .actions { display:flex; gap:8px; margin-bottom:6px; }
+  h2 { font-size:14px; margin:18px 0 4px; }
+  .joint { display:grid; grid-template-columns:52px minmax(0,1fr) 62px; align-items:center; gap:10px; min-height:30px; }
+  .joint label { font-weight:600; }
+  .joint output { text-align:right; font-variant-numeric:tabular-nums; }
+  .joint.nodata output { color:var(--soft); }
+  input[type="range"] { width:100%; margin:0; accent-color:var(--accent); }
+  details { margin-top:20px; color:var(--soft); font-size:14px; }
+  summary { cursor:pointer; color:var(--text); }
+  a { color:var(--accent); }
+  #nogl { position:absolute; inset:0; display:grid; place-items:center; padding:24px; text-align:center; }
+  [hidden] { display:none !important; }
+  @media (max-width:820px) {
+    body { grid-template-columns:none; grid-template-rows:52vh minmax(0,1fr); }
+    #panel { border-left:0; border-top:1px solid var(--line); }
+    #views { left:10px; bottom:10px; }
+    button { padding:5px 10px; }
+  }
+</style>
+</head>
+<body>
+<main id="stage">
+  <canvas id="view" tabindex="0" role="img" aria-label="3D model of the International Space Station. Drag or use the arrow keys to turn it, scroll or use plus and minus to zoom."></canvas>
+  <p id="nogl" hidden>This page needs WebGL 2, which your browser does not provide. The angles are still listed next to it.</p>
+  <div id="views">
+    <button type="button" data-view="behind">Behind</button>
+    <button type="button" data-view="top">Top</button>
+    <button type="button" data-view="side">Side</button>
+    <button type="button" id="labels" aria-pressed="true">Labels</button>
+  </div>
+  <svg id="axes" viewBox="-78 -56 156 112" aria-hidden="true"></svg>
+</main>
+<aside id="panel">
+  <h1>ISS Mimic: 3D station</h1>
+  <div id="status" data-state="connecting"><b role="status">Connecting</b><span>Waiting for the telemetry feed.</span></div>
+  <div class="actions">
+    <button type="button" id="live" hidden>Back to telemetry</button>
+    <button type="button" id="reset">Reset joints</button>
+  </div>
+  <div id="joints"></div>
+  <details>
+    <summary>About this model</summary>
+    <p>The shapes are simple and the sizes are approximate, from published dimensions. The newer roll-out arrays and visiting vehicles are not shown.</p>
+    <p>Zero positions and directions follow the joint picture in the <a href="https://github.com/ISS-Mimic/Mimic/wiki/International-Space-Station">ISS Mimic wiki</a>. All numbers are also on the <a href="dashboard.html">dashboard</a>.</p>
+  </details>
+</aside>
+
+<script>
+"use strict";
+/* Body axes, in metres: X forward, Y starboard, Z toward Earth. The origin is the middle of the truss.
+
+   Joint rule, read from Wiki/Images/ISS_Angles.png and checked against Pi/RecordedData:
+   - SARJ: right-handed about the axis that points outboard. At 0 the wing masts lie along X.
+   - BGA:  right-handed about the mast, away from the truss. `up` is the angle at which the cells
+           face away from Earth while the SARJ is at 0.
+   - TRRJ: right-handed about X. At 0 the radiators lie flat, at 90 they stand upright. */
+const JOINTS = [
+  { id: "PSARJ", pui: "S0000004", kind: "sarj", side: -1, group: "Truss (SARJ)", name: "Port solar alpha rotary joint" },
+  { id: "SSARJ", pui: "S0000003", kind: "sarj", side: 1, group: "Truss (SARJ)", name: "Starboard solar alpha rotary joint" },
+  { id: "2B", pui: "P6000008", kind: "bga", side: -1, fore: 1, y: 48.5, up: 270, group: "Port wings (BGA)" },
+  { id: "4A", pui: "P4000008", kind: "bga", side: -1, fore: 1, y: 34, up: 270, group: "Port wings (BGA)" },
+  { id: "4B", pui: "P6000007", kind: "bga", side: -1, fore: -1, y: 48.5, up: 90, group: "Port wings (BGA)" },
+  { id: "2A", pui: "P4000007", kind: "bga", side: -1, fore: -1, y: 34, up: 90, group: "Port wings (BGA)" },
+  { id: "1A", pui: "S4000007", kind: "bga", side: 1, fore: 1, y: 34, up: 90, group: "Starboard wings (BGA)" },
+  { id: "3B", pui: "S6000007", kind: "bga", side: 1, fore: 1, y: 48.5, up: 90, group: "Starboard wings (BGA)" },
+  { id: "3A", pui: "S4000008", kind: "bga", side: 1, fore: -1, y: 34, up: 270, group: "Starboard wings (BGA)" },
+  { id: "1B", pui: "S6000008", kind: "bga", side: 1, fore: -1, y: 48.5, up: 270, group: "Starboard wings (BGA)" },
+  { id: "PTRRJ", pui: "S0000002", kind: "trrj", side: -1, group: "Radiators (TRRJ)", name: "Port thermal radiator rotary joint" },
+  { id: "STRRJ", pui: "S0000001", kind: "trrj", side: 1, group: "Radiators (TRRJ)", name: "Starboard thermal radiator rotary joint" },
+];
+const byId = Object.fromEntries(JOINTS.map(j => [j.id, j]));
+const startOf = j => j.kind === "bga" ? j.up : 0; // wings and radiators flat, shown until telemetry arrives
+for (const j of JOINTS) { j.shown = j.target = startOf(j); j.telemetry = null; }
+
+/* ---------- 4x4 matrices, column-major ---------- */
+const rad = d => d * Math.PI / 180;
+const move = (x, y, z) => [1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1];
+const rotX = d => { const c = Math.cos(rad(d)), s = Math.sin(rad(d)); return [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]; };
+const rotY = d => { const c = Math.cos(rad(d)), s = Math.sin(rad(d)); return [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]; };
+const rotZ = d => { const c = Math.cos(rad(d)), s = Math.sin(rad(d)); return [c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]; };
+function mul(a, b) {
+  const o = new Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+    o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+  return o;
+}
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const unit = a => { const l = Math.hypot(...a) || 1; return a.map(v => v / l); };
+
+/* Where a joint puts the parts attached to it. A BGA rides on the SARJ of its side. */
+function jointFrame(id, angle = k => byId[k].shown) {
+  const j = byId[id];
+  if (!j) return move(0, 0, 0);
+  if (j.kind === "sarj") return rotY(j.side * angle(id));
+  if (j.kind === "trrj") return mul(move(-2.2, j.side * 13.5, 0), rotX(angle(id)));
+  return mul(mul(jointFrame(j.side > 0 ? "SSARJ" : "PSARJ", angle), move(j.fore * 1.6, j.side * j.y, 0)), rotX(j.fore * (angle(id) - j.up)));
+}
+
+/* ---------- The station: boxes and cylinders ---------- */
+const HULL = [.82,.83,.86], TRUSS = [.62,.66,.72], WHITE = [.95,.96,.98], CELLS = [.10,.19,.46], BACK = [.80,.53,.22], GOLD = [.80,.70,.44];
+const PLAIN = 0, SOLAR = 1, PANEL = 2;
+const PARTS = [];
+const box = (joint, at, size, color, pattern = PLAIN) => PARTS.push({ mesh: "box", joint, frame: move(...at), size, color, pattern });
+const can = (axis, at, length, width, color = HULL) => PARTS.push({
+  mesh: "can", joint: "", size: [length, width, width], color, pattern: PLAIN,
+  frame: mul(move(...at), axis === "y" ? rotZ(90) : axis === "z" ? rotY(90) : move(0, 0, 0)),
+});
+
+box("", [0, 0, 0], [3.4, 48, 3.4], TRUSS);                 // truss between the two SARJs
+can("x", [14.4, 0, 5], 1.9, 2.4);                          // PMA-2
+can("x", [10.0, 0, 5], 6.7, 4.4);                          // Harmony
+can("x", [2.3, 0, 5], 8.5, 4.3);                           // Destiny
+can("y", [10.7, 5.7, 5], 6.9, 4.5);                        // Columbus
+can("y", [10.7, -7.8, 5], 11.2, 4.4);                      // Kibo
+can("z", [10.7, -9.4, .7], 4.2, 4.4);                      // Kibo storage module
+box("", [10.7, -16.2, 5.5], [5, 5.6, 4], GOLD);            // Kibo exposed facility
+can("x", [-4.7, 0, 5], 5.5, 4.6);                          // Unity
+can("y", [-4.7, -5.6, 5], 6.7, 4.5);                       // Tranquility
+can("z", [-4.7, -6.6, 8], 1.5, 3);                         // Cupola
+can("x", [.9, -6.6, 5], 6.6, 4.6);                         // Leonardo
+can("x", [-9, -6.6, 5], 4, 3.2);                           // BEAM
+can("y", [-4.7, 5, 5], 5.5, 4);                            // Quest
+can("x", [-8.4, 0, 5], 1.9, 2.4);                          // PMA-1
+can("x", [-15.6, 0, 5], 12.6, 4.1);                        // Zarya
+can("z", [-12.4, 0, 10], 6, 2.4);                          // Rassvet
+can("x", [-28.5, 0, 5], 13.1, 4.2);                        // Zvezda
+can("z", [-23.9, 0, .9], 4, 2.6);                          // Poisk
+can("z", [-23.9, 0, 13.6], 13.1, 4.3);                     // Nauka
+can("z", [-23.9, 0, 22.6], 4.9, 3.3);                      // Prichal
+for (const s of [1, -1]) box("", [-30.9, s * 8.85, 5], [3.4, 12, .3], CELLS, SOLAR); // Zvezda arrays
+
+for (const j of JOINTS) {
+  if (j.kind === "sarj") {
+    box(j.id, [0, j.side * 25.2, 0], [4.4, 1.8, 4.4], HULL);                           // rotary joint
+    box(j.id, [0, j.side * 37.6, 0], [2.8, 23, 2.8], TRUSS);                           // outboard truss
+    for (const y of [30, 44.5]) box(j.id, [0, j.side * y, 8.6], [.3, 3.4, 13.6], WHITE, PANEL); // fixed PV radiators
+  } else if (j.kind === "trrj") {
+    box(j.id, [-1, 0, 0], [1.2, 11, 1.2], TRUSS);
+    for (const y of [-3.7, 0, 3.7]) box(j.id, [-13.2, y, 0], [22.8, 3.4, .25], WHITE, PANEL);
+  } else {
+    box(j.id, [0, 0, 0], [2.2, 2.6, 2.6], HULL);                                       // gimbal housing
+    box(j.id, [j.fore * 18, 0, 0], [35, .7, .7], HULL);                                // mast
+    for (const y of [-3.2, 3.2]) {
+      box(j.id, [j.fore * 18.6, y, -.1], [33.5, 5.2, .14], CELLS, SOLAR);              // cells
+      box(j.id, [j.fore * 18.6, y, .1], [33.5, 5.2, .14], BACK, SOLAR);                // back of the blanket
+    }
+  }
+}
+
+/* ---------- Drawing ---------- */
+const canvas = document.getElementById("view"), stage = document.getElementById("stage");
+const gl = canvas.getContext("webgl2", { antialias: true });
+const VIEWS = { start: [24, 32, 145], behind: [0, 24, 140], top: [0, 89.9, 145], side: [90, 4, 130] };
+const cam = { yaw: 24, pitch: 32, dist: 145 };
+let dirty = true, focusJoint = "", program, meshes, uniforms;
+
+function setupGl() {
+  const compile = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  program = gl.createProgram();
+  gl.attachShader(program, compile(gl.VERTEX_SHADER, `#version 300 es
+    layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNormal;
+    uniform mat4 uCamera, uFrame; uniform vec3 uSize;
+    out vec3 vWorld, vNormal, vLocal;
+    void main() {
+      vLocal = aPos * uSize;
+      vec4 w = uFrame * vec4(vLocal, 1.0);
+      vWorld = w.xyz; vNormal = mat3(uFrame) * (aNormal / uSize);
+      gl_Position = uCamera * w;
+    }`));
+  gl.attachShader(program, compile(gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float;
+    in vec3 vWorld, vNormal, vLocal; out vec4 outColor;
+    uniform vec3 uColor, uEye, uLight; uniform int uPattern; uniform float uFocus;
+    float lines(float x, float step_) { float d = abs(fract(x / step_ - .5) - .5) * step_; float w = fwidth(x); return (1. - smoothstep(0., w * 1.4, d)) * clamp(step_ / w / 6., 0., 1.); }
+    void main() {
+      vec3 n = normalize(vNormal), v = normalize(uEye - vWorld), c = uColor;
+      if (uPattern == 1) c = mix(c, c * 1.9 + .05, max(lines(vLocal.x, 1.6), lines(vLocal.y, 1.04)) * .45);
+      if (uPattern == 2) c *= 1. - .16 * lines(vLocal.x + vLocal.z, 2.7);
+      float key = max(dot(n, uLight), 0.), fill = max(dot(n, v), 0.);
+      float shine = pow(max(dot(n, normalize(uLight + v)), 0.), 40.) * (uPattern == 1 ? .35 : .12);
+      c = c * (.30 + .62 * key + .26 * fill) + shine;
+      c = mix(c, vec3(.49, .77, 1.), uFocus * .45);
+      outColor = vec4(pow(c, vec3(.92)), 1.);
+    }`));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  uniforms = Object.fromEntries(["uCamera","uFrame","uSize","uColor","uEye","uLight","uPattern","uFocus"].map(n => [n, gl.getUniformLocation(program, n)]));
+  meshes = { box: upload(boxMesh()), can: upload(canMesh(36)) };
+  gl.enable(gl.DEPTH_TEST);
+}
+function boxMesh() {
+  const out = [];
+  for (let a = 0; a < 3; a++) for (const s of [-1, 1]) {
+    const n = [0, 0, 0], u = [0, 0, 0], v = [0, 0, 0];
+    n[a] = s; u[(a + 1) % 3] = 1; v[(a + 2) % 3] = 1;
+    for (const [p, q] of [[-1,-1],[1,-1],[1,1],[-1,-1],[1,1],[-1,1]]) out.push(...n.map((_, k) => (n[k] + p*u[k] + q*v[k]) / 2), ...n);
+  }
+  return out;
+}
+function canMesh(sides) { // unit cylinder along X
+  const out = [], ring = k => { const a = 2 * Math.PI * k / sides; return [Math.cos(a), Math.sin(a)]; };
+  for (let k = 0; k < sides; k++) {
+    const a = ring(k), b = ring(k + 1);
+    for (const [r, x] of [[a,-.5],[b,-.5],[b,.5],[a,-.5],[b,.5],[a,.5]]) out.push(x, r[0]/2, r[1]/2, 0, r[0], r[1]);
+    for (const x of [-.5, .5]) for (const r of [[0,0], a, b]) out.push(x, r[0]/2, r[1]/2, x * 2, 0, 0);
+  }
+  return out;
+}
+function upload(data) {
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  for (const k of [0, 1]) { gl.enableVertexAttribArray(k); gl.vertexAttribPointer(k, 3, gl.FLOAT, false, 24, k * 12); }
+  return { vao, count: data.length / 6 };
+}
+function camera() {
+  const y = rad(cam.yaw), p = rad(cam.pitch);
+  const back = [-Math.cos(p) * Math.cos(y), Math.cos(p) * Math.sin(y), -Math.sin(p)]; // yaw 0 looks forward from behind
+  const right = [Math.sin(y), Math.cos(y), 0], up = cross(back, right);
+  const w = canvas.clientWidth || 1, h = canvas.clientHeight || 1;
+  const dist = cam.dist * Math.max(1, 1.45 * h / w), target = [-1, 0, 2], eye = target.map((t, k) => t + back[k] * dist);
+  const f = 1 / Math.tan(rad(20)), near = 2, far = 900;
+  const view = [right[0],up[0],back[0],0, right[1],up[1],back[1],0, right[2],up[2],back[2],0, -dot(right,eye),-dot(up,eye),-dot(back,eye),1];
+  const proj = [f*h/w,0,0,0, 0,f,0,0, 0,0,(far+near)/(near-far),-1, 0,0,2*far*near/(near-far),0];
+  return { matrix: mul(proj, view), eye, right, up, back, w, h };
+}
+function draw() {
+  const c = camera(), frames = { "": jointFrame("") };
+  for (const j of JOINTS) frames[j.id] = jointFrame(j.id);
+  if (gl) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2), W = Math.round(c.w * dpr), H = Math.round(c.h * dpr);
+    if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+    gl.viewport(0, 0, W, H);
+    gl.clearColor(.047, .067, .106, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(program);
+    gl.uniformMatrix4fv(uniforms.uCamera, false, c.matrix);
+    gl.uniform3fv(uniforms.uEye, c.eye);
+    gl.uniform3fv(uniforms.uLight, unit(c.back.map((b, k) => b * .55 + c.up[k] * .75 - c.right[k] * .45))); // a studio light, not the Sun
+    for (const p of PARTS) {
+      gl.uniformMatrix4fv(uniforms.uFrame, false, mul(frames[p.joint], p.frame));
+      gl.uniform3fv(uniforms.uSize, p.size);
+      gl.uniform3fv(uniforms.uColor, p.color);
+      gl.uniform1i(uniforms.uPattern, p.pattern);
+      gl.uniform1f(uniforms.uFocus, p.joint && p.joint === focusJoint ? 1 : 0);
+      gl.bindVertexArray(meshes[p.mesh].vao);
+      gl.drawArrays(gl.TRIANGLES, 0, meshes[p.mesh].count);
+    }
+  }
+  for (const j of JOINTS) {
+    const at = j.kind === "bga" ? [j.fore * 38, 0, 0] : j.kind === "sarj" ? [0, j.side * 25.2, -4] : [-27, 0, 0];
+    const f = frames[j.id], q = [0, 1, 2].map(k => f[k]*at[0] + f[4+k]*at[1] + f[8+k]*at[2] + f[12+k]);
+    const m = c.matrix, w = m[3]*q[0] + m[7]*q[1] + m[11]*q[2] + m[15];
+    const x = ((m[0]*q[0] + m[4]*q[1] + m[8]*q[2] + m[12]) / w * .5 + .5) * c.w, y = (.5 - (m[1]*q[0] + m[5]*q[1] + m[9]*q[2] + m[13]) / w * .5) * c.h;
+    j.label.style.transform = `translate(${x.toFixed(1)}px,${y.toFixed(1)}px) translate(-50%,-50%)`;
+  }
+  drawAxes(c);
+}
+const AXES = [["Forward", [1, 0, 0]], ["Starboard", [0, 1, 0]], ["Earth", [0, 0, 1]]].map(([name, dir]) => {
+  const make = t => document.getElementById("axes").appendChild(document.createElementNS("http://www.w3.org/2000/svg", t));
+  const line = make("line"), text = make("text");
+  line.setAttribute("stroke", "#a3b0c6"); line.setAttribute("stroke-width", "2"); text.textContent = name;
+  return { dir, line, text };
+});
+function drawAxes(c) {
+  for (const a of AXES) {
+    const x = dot(a.dir, c.right), y = -dot(a.dir, c.up);
+    a.line.setAttribute("x2", x * 28); a.line.setAttribute("y2", y * 28);
+    a.text.setAttribute("x", x * 50); a.text.setAttribute("y", y * 42);
+    a.text.style.opacity = a.line.style.opacity = Math.hypot(x, y) < .25 ? 0 : 1; // pointing at the viewer
+  }
+}
+
+/* ---------- Angles: telemetry or sliders ---------- */
+let manual = false;
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+const wrap = d => ((d % 360) + 540) % 360 - 180; // shortest way round
+function setTarget(j, deg) { j.target = deg; dirty = true; }
+function applyTelemetry() { for (const j of JOINTS) setTarget(j, j.telemetry ?? startOf(j)); }
+let before = 0;
+function tick(now) { // draws only when something moved, so an idle or hidden page costs nothing
+  const dt = Math.min((now - before) / 1000, .1); before = now;
+  let moving = false;
+  for (const j of JOINTS) {
+    const gap = wrap(j.target - j.shown);
+    if (!gap) continue;
+    j.shown = calm.matches || Math.abs(gap) < .02 ? j.target : j.shown + gap * (1 - Math.exp(-dt * 6));
+    moving = true;
+  }
+  if (moving || dirty) { dirty = false; draw(); rows(); }
+  requestAnimationFrame(tick);
+}
+function rows() {
+  for (const j of JOINTS) {
+    const nodata = !manual && j.telemetry === null, text = nodata ? "no data" : j.target.toFixed(1) + "°";
+    if (j.output.textContent !== text) j.output.textContent = text;
+    j.row.classList.toggle("nodata", nodata);
+    if (document.activeElement !== j.slider || !manual) j.slider.value = j.kind === "trrj" ? wrap(j.target) : ((j.target % 360) + 360) % 360;
+  }
+}
+function goManual() { if (!manual) { manual = true; for (const j of JOINTS) j.target = j.shown; status(); } }
+
+const list = document.getElementById("joints");
+for (const j of JOINTS) {
+  if (!list.lastGroup || list.lastGroup !== j.group) { const h = list.appendChild(document.createElement("h2")); h.textContent = list.lastGroup = j.group; }
+  j.row = list.appendChild(document.createElement("div")); j.row.className = "joint";
+  const name = j.name || "Solar array wing " + j.id, [lo, hi] = j.kind === "trrj" ? [-160, 160] : [0, 360];
+  j.row.title = `${name}, telemetry item ${j.pui}`;
+  j.row.innerHTML = `<label for="s${j.id}">${j.id}</label><input id="s${j.id}" type="range" min="${lo}" max="${hi}" step="1" aria-label="${name}, degrees"><output for="s${j.id}"></output>`;
+  [j.slider, j.output] = [j.row.children[1], j.row.children[2]];
+  j.slider.addEventListener("input", () => { goManual(); setTarget(j, +j.slider.value); j.shown = j.target; });
+  for (const [on, id] of [["pointerenter", j.id], ["pointerleave", ""], ["focusin", j.id], ["focusout", ""]]) j.row.addEventListener(on, () => { focusJoint = id; dirty = true; });
+  j.label = stage.insertBefore(document.createElement("span"), document.getElementById("views")); j.label.className = "label"; j.label.textContent = j.id;
+}
+document.getElementById("reset").addEventListener("click", () => { goManual(); for (const j of JOINTS) setTarget(j, startOf(j)); });
+document.getElementById("live").addEventListener("click", () => { manual = false; applyTelemetry(); status(); });
+
+/* ---------- Telemetry: the same feed and items as dashboard.html ---------- */
+const feed = { state: "connecting", clock: null, signal: null, since: Date.now() };
+const MAX_AGE_S = 60; // generous, because the visitor's own clock can be a little wrong
+function issTime(hours) { // hours since 31 December of the year before
+  const now = Date.now(); let year = new Date(now).getUTCFullYear(), t;
+  do t = Date.UTC(year--, 0, 1) + (hours - 24) * 3600e3; while (t > now + 864e5);
+  return t;
+}
+const utc = t => new Date(t).toLocaleString("en-GB", { timeZone: "UTC", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }) + " UTC";
+function status() {
+  const known = JOINTS.filter(j => j.telemetry !== null).length, some = known && known < JOINTS.length ? ` ${known} of ${JOINTS.length} joints are reporting.` : "";
+  const age = feed.clock === null ? null : (Date.now() - feed.clock) / 1000;
+  let s;
+  if (manual) s = ["manual", "Moved by hand", "These angles are not from the station."];
+  else if (known && age === null) s = ["old", "Telemetry of unknown age", "The station's clock is not being sent, so these angles may be old."];
+  else if (known && Math.abs(age) > MAX_AGE_S) s = ["old", "Old telemetry", `The station's clock stopped at ${utc(feed.clock)}. These are the last angles sent.${some}`];
+  else if (known && feed.signal !== "24") s = ["lost", "Signal lost", `Showing the last angles, from ${utc(feed.clock)}. Short gaps are normal.`];
+  else if (known) s = ["live", "Live from the ISS", `${utc(feed.clock)}.${some}`];
+  else if (feed.state === "failed") s = ["offline", "Cannot reach the telemetry feed", "The wings are drawn flat. Move the sliders to try the joints."];
+  else if (Date.now() - feed.since > 10000) s = ["offline", "The telemetry feed is offline", "It sends no data now. The wings are drawn flat. Move the sliders to try the joints."];
+  else s = ["connecting", "Connecting", "Waiting for the telemetry feed."];
+  const el = document.getElementById("status");
+  if (el.dataset.state !== s[0]) el.dataset.state = s[0];
+  if (el.children[0].textContent !== s[1]) el.children[0].textContent = s[1];
+  if (el.children[1].textContent !== s[2]) el.children[1].textContent = s[2];
+  document.getElementById("live").hidden = !manual;
+}
+function onJoint(update) { // keeps only the newest value, so nothing piles up while the page is hidden
+  const j = JOINTS.find(k => k.pui === update.getItemName()), raw = update.getValue("Value"), deg = raw === null || raw === "" ? NaN : Number(raw);
+  if (!j || !Number.isFinite(deg)) return;
+  j.telemetry = deg;
+  if (!manual) setTarget(j, deg);
+}
+function onClock(update) {
+  const h = parseFloat(update.getValue("TimeStamp"));
+  if (Number.isFinite(h)) feed.clock = issTime(h);
+  feed.signal = update.getValue("Status.Class");
+}
+const script = src => new Promise((ok, no) => { const s = document.createElement("script"); s.src = src; s.onload = ok; s.onerror = () => no(new Error(src)); document.head.append(s); });
+async function connect() {
+  await script("https://demos.lightstreamer.com/commons/require.js");
+  await script("https://demos.lightstreamer.com/commons/lightstreamer.min.js");
+  require(["LightstreamerClient", "Subscription"], (LightstreamerClient, Subscription) => {
+    const client = new LightstreamerClient("https://push.lightstreamer.com", "ISSLIVE");
+    const joints = new Subscription("MERGE", JOINTS.map(j => j.pui), ["Value"]);
+    const clock = new Subscription("MERGE", ["TIME_000001"], ["TimeStamp", "Status.Class"]);
+    joints.addListener({ onItemUpdate: onJoint });
+    clock.addListener({ onItemUpdate: onClock });
+    client.subscribe(joints); client.subscribe(clock);
+    client.connect();
+  });
+}
+
+/* ---------- Mouse, touch and keyboard ---------- */
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+function turn(dx, dy) { cam.yaw = (cam.yaw + dx) % 360; cam.pitch = clamp(cam.pitch + dy, -89.9, 89.9); dirty = true; }
+function zoom(k) { cam.dist = clamp(cam.dist * k, 35, 320); dirty = true; }
+const fingers = new Map();
+canvas.addEventListener("pointerdown", e => { canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, [e.clientX, e.clientY]); });
+canvas.addEventListener("pointermove", e => {
+  const old = fingers.get(e.pointerId);
+  if (!old) return;
+  const others = [...fingers].filter(([id]) => id !== e.pointerId).map(([, p]) => p);
+  if (others.length) zoom(Math.hypot(old[0] - others[0][0], old[1] - others[0][1]) / Math.max(1, Math.hypot(e.clientX - others[0][0], e.clientY - others[0][1])));
+  else turn((e.clientX - old[0]) * .35, (e.clientY - old[1]) * .35);
+  fingers.set(e.pointerId, [e.clientX, e.clientY]);
+});
+for (const t of ["pointerup", "pointercancel"]) canvas.addEventListener(t, e => fingers.delete(e.pointerId));
+canvas.addEventListener("wheel", e => { e.preventDefault(); zoom(Math.exp(clamp(e.deltaY, -120, 120) * .0012)); }, { passive: false });
+canvas.addEventListener("keydown", e => {
+  const act = { ArrowLeft: () => turn(-5, 0), ArrowRight: () => turn(5, 0), ArrowUp: () => turn(0, 5), ArrowDown: () => turn(0, -5), "+": () => zoom(.9), "=": () => zoom(.9), "-": () => zoom(1.1) }[e.key];
+  if (act) { e.preventDefault(); act(); }
+});
+function look(name) { [cam.yaw, cam.pitch, cam.dist] = VIEWS[name]; dirty = true; }
+canvas.addEventListener("dblclick", () => look("start"));
+for (const b of document.querySelectorAll("[data-view]")) b.addEventListener("click", () => look(b.dataset.view));
+document.getElementById("labels").addEventListener("click", e => { const off = stage.classList.toggle("no-labels"); e.target.setAttribute("aria-pressed", String(!off)); });
+new ResizeObserver(() => { dirty = true; }).observe(stage);
+
+/* ---------- Start ---------- */
+if (gl) {
+  setupGl();
+  canvas.addEventListener("webglcontextlost", e => e.preventDefault());
+  canvas.addEventListener("webglcontextrestored", () => { setupGl(); dirty = true; });
+} else document.getElementById("nogl").hidden = false;
+setInterval(status, 1000);
+requestAnimationFrame(tick);
+connect().catch(() => { feed.state = "failed"; status(); });
+</script>
+</body>
+</html>
