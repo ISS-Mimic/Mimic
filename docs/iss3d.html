@@ -41,7 +41,7 @@
   a { color:var(--accent); }
   #nogl { position:absolute; inset:0; display:grid; place-items:center; padding:24px; text-align:center; }
   [hidden] { display:none !important; }
-  /* iss3d.html?widget: only the model and its status, to embed in another page */
+  /* Widget, when embedded in another page: only the model, its status and a link */
   #open { display:none; }
   .widget body { display:block; }
   .widget #stage { height:100%; }
@@ -88,7 +88,7 @@
 
 <script>
 "use strict";
-const widget = new URLSearchParams(location.search).has("widget");
+const widget = window !== window.top || new URLSearchParams(location.search).has("widget"); // inside another page, or iss3d.html?widget
 /* Body axes, in metres: X forward, Y starboard, Z toward Earth. The origin is the middle of the truss.
 
    Joint rule, read from Wiki/Images/ISS_Angles.png and checked against Pi/RecordedData:
