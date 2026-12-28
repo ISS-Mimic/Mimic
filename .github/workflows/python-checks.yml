@@ -12,7 +12,7 @@ permissions:
 jobs:
   compile:
     name: Compile (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04     # newer runners have no Python 3.9
     strategy:
       fail-fast: false
       matrix:
@@ -29,7 +29,7 @@ jobs:
 
   errors:
     name: Undefined names and similar errors
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
