@@ -41,6 +41,15 @@
   a { color:var(--accent); }
   #nogl { position:absolute; inset:0; display:grid; place-items:center; padding:24px; text-align:center; }
   [hidden] { display:none !important; }
+  /* Widget, when embedded in another page: only the model, its status and a link */
+  #open { display:none; }
+  .widget body { display:block; }
+  .widget #stage { height:100%; }
+  .widget #panel, .widget #views, .widget #axes, .widget .label, .widget #nogl span, .widget #status span { display:none; }
+  .widget canvas { touch-action:pan-y; }
+  .widget #status, .widget #open { display:block; position:absolute; margin:0; min-height:0; padding:1px 8px; background:rgba(12,17,27,.78); font-size:13px; }
+  .widget #status { left:8px; top:8px; pointer-events:none; }
+  .widget #open { right:8px; bottom:8px; border-radius:4px; }
   @media (max-width:820px) {
     body { grid-template-columns:none; grid-template-rows:52vh minmax(0,1fr); }
     #panel { border-left:0; border-top:1px solid var(--line); }
@@ -52,13 +61,14 @@
 <body>
 <main id="stage">
   <canvas id="view" tabindex="0" role="img" aria-label="3D model of the International Space Station. Drag or use the arrow keys to turn it, scroll or use plus and minus to zoom."></canvas>
-  <p id="nogl" hidden>This page needs WebGL 2, which your browser does not provide. The angles are still listed next to it.</p>
+  <p id="nogl" hidden>This page needs WebGL 2, which your browser does not provide. <span>The angles are still listed next to it.</span></p>
   <div id="views">
     <button type="button" data-view="behind">Behind</button>
     <button type="button" data-view="top">Top</button>
     <button type="button" data-view="side">Side</button>
     <button type="button" id="labels" aria-pressed="true">Labels</button>
   </div>
+  <a id="open" href="iss3d.html" target="_blank">Open the 3D station</a>
   <svg id="axes" viewBox="-78 -56 156 112" aria-hidden="true"></svg>
 </main>
 <aside id="panel">
@@ -78,6 +88,7 @@
 
 <script>
 "use strict";
+const widget = window !== window.top || new URLSearchParams(location.search).has("widget"); // inside another page, or iss3d.html?widget
 /* Body axes, in metres: X forward, Y starboard, Z toward Earth. The origin is the middle of the truss.
 
    Joint rule, read from Wiki/Images/ISS_Angles.png and checked against Pi/RecordedData:
@@ -417,11 +428,11 @@ canvas.addEventListener("pointermove", e => {
   if (!old) return;
   const others = [...fingers].filter(([id]) => id !== e.pointerId).map(([, p]) => p);
   if (others.length) zoom(Math.hypot(old[0] - others[0][0], old[1] - others[0][1]) / Math.max(1, Math.hypot(e.clientX - others[0][0], e.clientY - others[0][1])));
-  else turn((e.clientX - old[0]) * .35, (e.clientY - old[1]) * .35);
+  else turn((e.clientX - old[0]) * .35, widget && e.pointerType === "touch" ? 0 : (e.clientY - old[1]) * .35); // there, swiping up or down scrolls the page
   fingers.set(e.pointerId, [e.clientX, e.clientY]);
 });
 for (const t of ["pointerup", "pointercancel"]) canvas.addEventListener(t, e => fingers.delete(e.pointerId));
-canvas.addEventListener("wheel", e => { e.preventDefault(); zoom(Math.exp(clamp(e.deltaY, -120, 120) * .0012)); }, { passive: false });
+if (!widget) canvas.addEventListener("wheel", e => { e.preventDefault(); zoom(Math.exp(clamp(e.deltaY, -120, 120) * .0012)); }, { passive: false });
 canvas.addEventListener("keydown", e => {
   const act = { ArrowLeft: () => turn(-5, 0), ArrowRight: () => turn(5, 0), ArrowUp: () => turn(0, 5), ArrowDown: () => turn(0, -5), "+": () => zoom(.9), "=": () => zoom(.9), "-": () => zoom(1.1) }[e.key];
   if (act) { e.preventDefault(); act(); }
@@ -433,6 +444,11 @@ document.getElementById("labels").addEventListener("click", e => { const off = s
 new ResizeObserver(() => { dirty = true; }).observe(stage);
 
 /* ---------- Start ---------- */
+if (widget) {
+  document.documentElement.classList.add("widget");
+  stage.append(document.getElementById("status"));
+  VIEWS.start[2] = cam.dist = 165; // a little further away, so the wings fit at any angle
+}
 if (gl) {
   setupGl();
   canvas.addEventListener("webglcontextlost", e => e.preventDefault());
