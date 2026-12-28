@@ -6,6 +6,9 @@ import pathlib
 import os
 import math
 import json
+
+from utils.logger import log_info, log_error
+
 try:
     import requests
     REQUESTS_AVAILABLE = True
@@ -17,8 +20,6 @@ from kivy.clock import Clock
 from kivy.uix.screenmanager import Screen
 from kivy.app import App
 from kivy.lang import Builder
-
-from utils.logger import log_info, log_error
 
 kv_path = pathlib.Path(__file__).with_name("MainScreen.kv")
 Builder.load_file(str(kv_path))

@@ -177,9 +177,9 @@ class MainListener:
                     "- Configure GN&C to attitude selected for emergency Soyuz departure"
                 ]
             }
-            if int(station_mode) in mode_messages.keys():
+            if int(value) in mode_messages.keys():
                 message = "**ISS Station Mode Change Alert** \n"
-                message += mode_messages[int(station_mode)]
+                message += "\n".join(mode_messages[int(value)])
                 message += " \n \n"
                 return message
         
@@ -430,7 +430,7 @@ class MainListener:
         def send_message(messages):
             try:
                 self.send_discord_message(messages)
-            except exception as e:
+            except Exception as e:
                 print(e)
 
         item_name = update.getItemName()

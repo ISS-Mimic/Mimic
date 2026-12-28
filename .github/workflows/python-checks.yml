@@ -1,0 +1,43 @@
+# .github/workflows/python-checks.yml
+name: Python checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read            # read-only, no secrets needed
+
+jobs:
+  compile:
+    name: Compile (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.11", "3.13"]   # Bullseye, Bookworm, Trixie
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: "*.py"                 # skip the large STL and image files
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m compileall -q .
+
+  errors:
+    name: Undefined names and similar errors
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: "*.py"
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install ruff==0.17.8
+      # Only rules for real errors, no style rules
+      - run: ruff check --isolated --select E9,F63,F7,F82 .
