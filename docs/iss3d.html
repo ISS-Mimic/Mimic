@@ -76,12 +76,13 @@
   <div id="status" data-state="connecting"><b role="status">Connecting</b><span>Waiting for the telemetry feed.</span></div>
   <div class="actions">
     <button type="button" id="live" hidden>Back to telemetry</button>
-    <button type="button" id="reset">Reset joints</button>
+    <button type="button" id="reset">Reset</button>
   </div>
   <div id="joints"></div>
   <details>
     <summary>About this model</summary>
     <p>The shapes are simple and the sizes are approximate, from published dimensions. The newer roll-out arrays and visiting vehicles are not shown.</p>
+    <p>The whole station is turned to its real attitude. Yaw, pitch and roll are measured from its flight path: at 0 it flies forward and level.</p>
     <p>Zero positions and directions follow the joint picture in the <a href="https://github.com/ISS-Mimic/Mimic/wiki/International-Space-Station">ISS Mimic wiki</a>. All numbers are also on the <a href="dashboard.html">dashboard</a>.</p>
   </details>
 </aside>
@@ -89,7 +90,10 @@
 <script>
 "use strict";
 const widget = window !== window.top || new URLSearchParams(location.search).has("widget"); // inside another page, or iss3d.html?widget
-/* Body axes, in metres: X forward, Y starboard, Z toward Earth. The origin is the middle of the truss.
+/* Station axes, in metres: X forward, Y starboard, Z toward Earth. The origin is the middle of the truss.
+
+   Attitude: the scene is the orbit frame (X along the flight path, Z toward Earth). The station's quaternion
+   turns it from there, as in dashboard.html. At yaw, pitch and roll 0 both sets of axes are the same.
 
    Joint rule, read from Wiki/Images/ISS_Angles.png and checked against Pi/RecordedData:
    - SARJ: right-handed about the axis that points outboard. At 0 the wing masts lie along X.
@@ -129,6 +133,23 @@ function mul(a, b) {
 const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
 const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
 const unit = a => { const l = Math.hypot(...a) || 1; return a.map(v => v / l); };
+
+/* Attitude as a quaternion [scalar, x, y, z], and as yaw, pitch and roll in degrees */
+const QUATERNION = ["USLAB000018", "USLAB000019", "USLAB000020", "USLAB000021"];
+const LEVEL = [1, 0, 0, 0];
+const ANGLES = [{ id: "Yaw", max: 180 }, { id: "Pitch", max: 90 }, { id: "Roll", max: 180 }];
+const attitude = { telemetry: [null, null, null, null], measured: null, target: LEVEL, shown: LEVEL, angles: [0, 0, 0] };
+function stationFrame([a, b, c, d]) {
+  return [a*a+b*b-c*c-d*d, 2*(b*c+a*d), 2*(b*d-a*c), 0, 2*(b*c-a*d), a*a-b*b+c*c-d*d, 2*(c*d+a*b), 0, 2*(b*d+a*c), 2*(c*d-a*b), a*a-b*b-c*c+d*d, 0, 0,0,0,1];
+}
+function toAngles(q) {
+  const m = stationFrame(q), deg = 180 / Math.PI;
+  return [Math.atan2(m[1], m[0]) * deg, -Math.asin(Math.max(-1, Math.min(1, m[2]))) * deg, Math.atan2(m[6], m[10]) * deg];
+}
+function fromAngles(angles) {
+  const [cy, cp, cr] = angles.map(d => Math.cos(rad(d) / 2)), [sy, sp, sr] = angles.map(d => Math.sin(rad(d) / 2));
+  return [cr*cp*cy + sr*sp*sy, sr*cp*cy - cr*sp*sy, cr*sp*cy + sr*cp*sy, cr*cp*sy - sr*sp*cy];
+}
 
 /* Where a joint puts the parts attached to it. A BGA rides on the SARJ of its side. */
 function jointFrame(id, angle = k => byId[k].shown) {
@@ -274,8 +295,8 @@ function camera() {
   return { matrix: mul(proj, view), eye, right, up, back, w, h };
 }
 function draw() {
-  const c = camera(), frames = { "": jointFrame("") };
-  for (const j of JOINTS) frames[j.id] = jointFrame(j.id);
+  const c = camera(), station = stationFrame(attitude.shown), frames = { "": station };
+  for (const j of JOINTS) frames[j.id] = mul(station, jointFrame(j.id));
   if (gl) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2), W = Math.round(c.w * dpr), H = Math.round(c.h * dpr);
     if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
@@ -305,7 +326,7 @@ function draw() {
   }
   drawAxes(c);
 }
-const AXES = [["Forward", [1, 0, 0]], ["Starboard", [0, 1, 0]], ["Earth", [0, 0, 1]]].map(([name, dir]) => {
+const AXES = [["Flight", [1, 0, 0]], ["Earth", [0, 0, 1]]].map(([name, dir]) => {
   const make = t => document.getElementById("axes").appendChild(document.createElementNS("http://www.w3.org/2000/svg", t));
   const line = make("line"), text = make("text");
   line.setAttribute("stroke", "#a3b0c6"); line.setAttribute("stroke-width", "2"); text.textContent = name;
@@ -325,7 +346,11 @@ let manual = false;
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
 const wrap = d => ((d % 360) + 540) % 360 - 180; // shortest way round
 function setTarget(j, deg) { j.target = deg; dirty = true; }
-function applyTelemetry() { for (const j of JOINTS) setTarget(j, j.telemetry ?? startOf(j)); }
+function setAttitude(q, angles = toAngles(q)) { attitude.target = q; attitude.angles = angles; dirty = true; }
+function applyTelemetry() {
+  for (const j of JOINTS) setTarget(j, j.telemetry ?? startOf(j));
+  setAttitude(attitude.measured ?? LEVEL);
+}
 let before = 0;
 function tick(now) { // draws only when something moved, so an idle or hidden page costs nothing
   const dt = Math.min((now - before) / 1000, .1); before = now;
@@ -336,10 +361,22 @@ function tick(now) { // draws only when something moved, so an idle or hidden pa
     j.shown = calm.matches || Math.abs(gap) < .02 ? j.target : j.shown + gap * (1 - Math.exp(-dt * 6));
     moving = true;
   }
+  const { target, shown } = attitude, same = target.reduce((sum, v, k) => sum + v * shown[k], 0); // 1 or -1: same attitude
+  if (1 - Math.abs(same) > 1e-9) {
+    const step = calm.matches ? 1 : 1 - Math.exp(-dt * 6), sign = same < 0 ? -1 : 1; // the sign picks the shortest way round
+    attitude.shown = unit(shown.map((v, k) => v + (sign * target[k] - v) * step));
+    moving = true;
+  }
   if (moving || dirty) { dirty = false; draw(); rows(); }
   requestAnimationFrame(tick);
 }
 function rows() {
+  ANGLES.forEach((a, k) => {
+    const nodata = !manual && !attitude.measured, text = nodata ? "no data" : (Math.round(attitude.angles[k] * 10) / 10 || 0).toFixed(1) + "°";
+    if (a.output.textContent !== text) a.output.textContent = text;
+    a.row.classList.toggle("nodata", nodata);
+    if (document.activeElement !== a.slider || !manual) a.slider.value = attitude.angles[k];
+  });
   for (const j of JOINTS) {
     const nodata = !manual && j.telemetry === null, text = nodata ? "no data" : j.target.toFixed(1) + "°";
     if (j.output.textContent !== text) j.output.textContent = text;
@@ -347,21 +384,28 @@ function rows() {
     if (document.activeElement !== j.slider || !manual) j.slider.value = j.kind === "trrj" ? wrap(j.target) : ((j.target % 360) + 360) % 360;
   }
 }
-function goManual() { if (!manual) { manual = true; for (const j of JOINTS) j.target = j.shown; status(); } }
+function goManual() { if (!manual) { manual = true; for (const j of JOINTS) j.target = j.shown; setAttitude(attitude.shown); status(); } }
 
 const list = document.getElementById("joints");
+function addRow(o, group, name, items, lo, hi, onInput) { // label, slider and number of one angle
+  if (list.lastGroup !== group) { const h = list.appendChild(document.createElement("h2")); h.textContent = list.lastGroup = group; }
+  o.row = list.appendChild(document.createElement("div")); o.row.className = "joint";
+  o.row.title = `${name}, telemetry ${items}`;
+  o.row.innerHTML = `<label for="s${o.id}">${o.id}</label><input id="s${o.id}" type="range" min="${lo}" max="${hi}" step="1" aria-label="${name}, degrees"><output for="s${o.id}"></output>`;
+  [o.slider, o.output] = [o.row.children[1], o.row.children[2]];
+  o.slider.addEventListener("input", () => { goManual(); onInput(+o.slider.value); });
+}
+ANGLES.forEach((a, k) => addRow(a, "Attitude", "Station " + a.id.toLowerCase(), "items USLAB000018 to USLAB000021", -a.max, a.max, value => {
+  const angles = attitude.angles.map((v, i) => i === k ? value : v);
+  setAttitude(fromAngles(angles), angles); attitude.shown = attitude.target;
+}));
 for (const j of JOINTS) {
-  if (!list.lastGroup || list.lastGroup !== j.group) { const h = list.appendChild(document.createElement("h2")); h.textContent = list.lastGroup = j.group; }
-  j.row = list.appendChild(document.createElement("div")); j.row.className = "joint";
   const name = j.name || "Solar array wing " + j.id, [lo, hi] = j.kind === "trrj" ? [-160, 160] : [0, 360];
-  j.row.title = `${name}, telemetry item ${j.pui}`;
-  j.row.innerHTML = `<label for="s${j.id}">${j.id}</label><input id="s${j.id}" type="range" min="${lo}" max="${hi}" step="1" aria-label="${name}, degrees"><output for="s${j.id}"></output>`;
-  [j.slider, j.output] = [j.row.children[1], j.row.children[2]];
-  j.slider.addEventListener("input", () => { goManual(); setTarget(j, +j.slider.value); j.shown = j.target; });
+  addRow(j, j.group, name, "item " + j.pui, lo, hi, value => { setTarget(j, value); j.shown = j.target; });
   for (const [on, id] of [["pointerenter", j.id], ["pointerleave", ""], ["focusin", j.id], ["focusout", ""]]) j.row.addEventListener(on, () => { focusJoint = id; dirty = true; });
   j.label = stage.insertBefore(document.createElement("span"), document.getElementById("views")); j.label.className = "label"; j.label.textContent = j.id;
 }
-document.getElementById("reset").addEventListener("click", () => { goManual(); for (const j of JOINTS) setTarget(j, startOf(j)); });
+document.getElementById("reset").addEventListener("click", () => { goManual(); for (const j of JOINTS) setTarget(j, startOf(j)); setAttitude(LEVEL); });
 document.getElementById("live").addEventListener("click", () => { manual = false; applyTelemetry(); status(); });
 
 /* ---------- Telemetry: the same feed and items as dashboard.html ---------- */
@@ -382,8 +426,8 @@ function status() {
   else if (known && Math.abs(age) > MAX_AGE_S) s = ["old", "Old telemetry", `The station's clock stopped at ${utc(feed.clock)}. These are the last angles sent.${some}`];
   else if (known && feed.signal !== "24") s = ["lost", "Signal lost", `Showing the last angles, from ${utc(feed.clock)}. Short gaps are normal.`];
   else if (known) s = ["live", "Live from the ISS", `${utc(feed.clock)}.${some}`];
-  else if (feed.state === "failed") s = ["offline", "Cannot reach the telemetry feed", "The wings are drawn flat. Move the sliders to try the joints."];
-  else if (Date.now() - feed.since > 10000) s = ["offline", "The telemetry feed is offline", "It sends no data now. The wings are drawn flat. Move the sliders to try the joints."];
+  else if (feed.state === "failed") s = ["offline", "Cannot reach the telemetry feed", "The station is drawn level, with flat wings. Move the sliders to try it."];
+  else if (Date.now() - feed.since > 10000) s = ["offline", "The telemetry feed is offline", "It sends no data now. The station is drawn level, with flat wings. Move the sliders to try it."];
   else s = ["connecting", "Connecting", "Waiting for the telemetry feed."];
   const el = document.getElementById("status");
   if (el.dataset.state !== s[0]) el.dataset.state = s[0];
@@ -391,11 +435,20 @@ function status() {
   if (el.children[1].textContent !== s[2]) el.children[1].textContent = s[2];
   document.getElementById("live").hidden = !manual;
 }
+const valueOf = update => { const raw = update.getValue("Value"); return raw === null || raw === "" ? NaN : Number(raw); };
 function onJoint(update) { // keeps only the newest value, so nothing piles up while the page is hidden
-  const j = JOINTS.find(k => k.pui === update.getItemName()), raw = update.getValue("Value"), deg = raw === null || raw === "" ? NaN : Number(raw);
+  const j = JOINTS.find(k => k.pui === update.getItemName()), deg = valueOf(update);
   if (!j || !Number.isFinite(deg)) return;
   j.telemetry = deg;
   if (!manual) setTarget(j, deg);
+}
+function onAttitude(update) {
+  const k = QUATERNION.indexOf(update.getItemName()), value = valueOf(update);
+  if (k < 0 || !Number.isFinite(value)) return;
+  attitude.telemetry[k] = value;
+  if (attitude.telemetry.includes(null) || Math.abs(Math.hypot(...attitude.telemetry) - 1) > .01) return; // not complete: a real attitude has length 1
+  attitude.measured = unit(attitude.telemetry);
+  if (!manual) setAttitude(attitude.measured);
 }
 function onClock(update) {
   const h = parseFloat(update.getValue("TimeStamp"));
@@ -410,9 +463,11 @@ async function connect() {
     const client = new LightstreamerClient("https://push.lightstreamer.com", "ISSLIVE");
     const joints = new Subscription("MERGE", JOINTS.map(j => j.pui), ["Value"]);
     const clock = new Subscription("MERGE", ["TIME_000001"], ["TimeStamp", "Status.Class"]);
+    const quaternion = new Subscription("MERGE", QUATERNION, ["Value"]);
     joints.addListener({ onItemUpdate: onJoint });
+    quaternion.addListener({ onItemUpdate: onAttitude });
     clock.addListener({ onItemUpdate: onClock });
-    client.subscribe(joints); client.subscribe(clock);
+    client.subscribe(joints); client.subscribe(quaternion); client.subscribe(clock);
     client.connect();
   });
 }
@@ -447,7 +502,7 @@ new ResizeObserver(() => { dirty = true; }).observe(stage);
 if (widget) {
   document.documentElement.classList.add("widget");
   stage.append(document.getElementById("status"));
-  VIEWS.start[2] = cam.dist = 165; // a little further away, so the wings fit at any angle
+  VIEWS.start[2] = cam.dist = 190; // further away, so the wings fit at any angle, also while the station turns
 }
 if (gl) {
   setupGl();
